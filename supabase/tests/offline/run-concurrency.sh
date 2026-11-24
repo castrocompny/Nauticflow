@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Corridas em 0089/0090/0092 em duas sessões psql independentes (W = vencedor, L = perdedor)
+# Corridas em 0089/0090/0091/0092 em duas sessões psql independentes (W = vencedor, L = perdedor)
 # + observador owner em sessão própria. Ver supabase/tests/README.md.
 #   a1: DONE x FAILED, DONE confirmado primeiro   a2: o inverso
 #   b1: mesmo transfer id em dois saques pending, vencedor X   b2: vencedor Y
@@ -9,18 +9,18 @@
 #   d1: link Asaas confirma primeiro; trial espera e recusa empresa vinculada
 #   d2: trial confirma primeiro; link Asaas espera e aplica depois
 set -u
-USAGE="uso: run-concurrency.sh --scenarios <lista de a1,a2,b1,b2,c1,c2,c3,d1,d2 sem repetição>"
+USAGE="uso: run-concurrency.sh --scenarios <lista de a1,a2,b1,b2,c1,c2,c3,d1,d2,e1,e2 sem repetição>"
 H=$(cd "$(dirname "$0")" && pwd)
 ARGV_COPY=("$@")
 source "$H/lib/common.sh"
 
 [ $# -eq 2 ] && [ "$1" = --scenarios ] || usage_die "argumentos"
 # lista inteira validada antes da divisão: `read -a` descartaria o campo vazio final (`a1,`)
-[[ "$2" =~ ^(a1|a2|b1|b2|c1|c2|c3|d1|d2)(,(a1|a2|b1|b2|c1|c2|c3|d1|d2))*$ ]] || usage_die "lista de cenários '$2' (vazia, campo vazio ou desconhecido)"
+[[ "$2" =~ ^(a1|a2|b1|b2|c1|c2|c3|d1|d2|e1|e2)(,(a1|a2|b1|b2|c1|c2|c3|d1|d2|e1|e2))*$ ]] || usage_die "lista de cenários '$2' (vazia, campo vazio ou desconhecido)"
 IFS=, read -ra SCS <<< "$2"
 seen=","
 for s in "${SCS[@]}"; do
-  case "$s" in a1|a2|b1|b2|c1|c2|c3|d1|d2) ;; *) usage_die "cenário desconhecido '$s'" ;; esac
+  case "$s" in a1|a2|b1|b2|c1|c2|c3|d1|d2|e1|e2) ;; *) usage_die "cenário desconhecido '$s'" ;; esac
   case "$seen" in *",$s,"*) usage_die "cenário repetido '$s'" ;; esac
   seen="$seen$s,"
 done
@@ -34,7 +34,9 @@ provenance_capture "$H/run-concurrency.sh" \
   "$REPO/supabase/migrations/0030_fecha_bypass_link_asaas_subscription.sql" \
   "$REPO/supabase/migrations/0090_marketplace_transfer_conflict_capture.sql" \
   "$REPO/supabase/migrations/0092_staging_trial_atomic_grant.sql" \
-  "$REPO/supabase/tests/database/staging_trial_atomic_grant.test.sql" || exit 1
+  "$REPO/supabase/migrations/0091_marketplace_refund_replay_isolation.sql" \
+  "$REPO/supabase/tests/database/staging_trial_atomic_grant.test.sql" \
+  "$REPO/supabase/tests/database/marketplace_refund_replay_isolation.test.sql" || exit 1
 
 declare -A SFD SPID SBPID SBSTART
 OPEN=() ALLAPPS=()
@@ -127,8 +129,13 @@ preamble() { # nome app
   send "$1" "select 'SESS:'||pid||'|'||backend_start from pg_stat_activity where pid = pg_backend_pid();"
   send "$1" 'begin isolation level read committed;'
   send "$1" "set local lock_timeout = '20s'; set local statement_timeout = '60s';"
-  send "$1" 'set local role service_role;'
-  send "$1" "select 'ID:'||current_user||'|'||session_user||'|'||current_setting('transaction_isolation')||'|'||current_setting('application_name')||'|lock_timeout='||current_setting('lock_timeout');"
+  if [[ "$1" == e*-* ]]; then
+    send "$1" 'set local role authenticated;'
+    send "$1" "set local request.jwt.claims to '{\"sub\":\"$E_ADMIN\",\"role\":\"authenticated\"}';"
+  else
+    send "$1" 'set local role service_role;'
+  fi
+  send "$1" "select 'ID:'||current_user||'|'||current_database()||'|'||session_user||'|'||current_setting('transaction_isolation')||'|'||current_setting('application_name')||'|lock_timeout='||current_setting('lock_timeout');"
   send "$1" '\echo MARK:ready'
 }
 rpc() { # nome key tipo saque transfer fee
@@ -145,6 +152,11 @@ rpc_c() { # nome key transfer (0090: mesmo motivo/evento; taxa e referência aus
 rpc_trial() { # sessão company_id admin_id reason
   send "$1" "set local request.jwt.claims to '{\"role\":\"service_role\"}';"
   send "$1" "select 'RPC:'||current_user||'|'||(public.grant_staging_trial('$2'::uuid, '$3'::uuid, '$4')->>'status');"
+  send "$1" '\echo RES SQLSTATE :SQLSTATE LAST_ERROR :LAST_ERROR_SQLSTATE :LAST_ERROR_MESSAGE'
+  send "$1" '\echo MARK:called'
+}
+rpc_refund() { # sessão reservation_id idempotency_key reason
+  send "$1" "select 'RPC:'||status||'|'||customer_refund_cents||'|'||operator_deduction_cents||'|'||is_replay||'|'||id from public.create_marketplace_refund_request('$2'::uuid, '$3', '$4');"
   send "$1" '\echo RES SQLSTATE :SQLSTATE LAST_ERROR :LAST_ERROR_SQLSTATE :LAST_ERROR_MESSAGE'
   send "$1" '\echo MARK:called'
 }
@@ -172,6 +184,7 @@ run_race() {
   local appW="nf0089-$TOK-$sc-W" appL="nf0089-$TOK-$sc-L" n call=rpc
   [ "$kind" = c ] && call=rpc_c
   [ "$kind" = d ] && call=call_d
+  [ "$kind" = e ] && call=rpc_refund
   if [ "$kind" = a ] || [ "$kind" = b ]; then
     [ "${W_ARGS[0]}" != "${L_ARGS[0]}" ] || { fail "$sc: event_keys iguais"; return 1; }
   fi
@@ -184,14 +197,21 @@ run_race() {
     [[ "${SBPID[$n]}" =~ ^[0-9]+$ ]] || { fail "$sc: PID do backend de $n ausente"; return 1; }
     echo "$n backend_pid=${SBPID[$n]} backend_start=${SBSTART[$n]}" >> "$RUN/sessions/index.txt"
   done
-  has_line "$W" "ID:service_role|postgres|read committed|$appW|lock_timeout=20s" &&
-  has_line "$L" "ID:service_role|postgres|read committed|$appL|lock_timeout=20s" || { fail "$sc: papel/isolamento/app inesperados"; return 1; }
+  local expected_role=service_role expected_db=${NF_LAB_DATABASE:-postgres} expected_user=${NF_LAB_DB_USER:-postgres}
+  [ "$kind" = e ] && expected_role=authenticated
+  has_line "$W" "ID:$expected_role|$expected_db|$expected_user|read committed|$appW|lock_timeout=20s" &&
+  has_line "$L" "ID:$expected_role|$expected_db|$expected_user|read committed|$appL|lock_timeout=20s" || { fail "$sc: papel/isolamento/app inesperados"; return 1; }
   local WP=${SBPID[$W]} LP=${SBPID[$L]}
   log "[$sc] W pid=$WP app=$appW | L pid=$LP app=$appL"
 
   $call "$W" "${W_ARGS[@]}"
   wait_mark "$W" called 30 || { fail "$sc: RPC do vencedor não retornou"; return 1; }
-  if [ "$kind" = d ] && [ "$want_w" = LINK_OK ]; then
+  if [ "$kind" = e ]; then
+    grep -Eq '^RPC:pending\|0\|0\|false\|[0-9a-f-]{36}$' "$RUN/sessions/$W.out" && grep -q '^RES SQLSTATE 00000 ' "$RUN/sessions/$W.out" ||
+      { fail "$sc: refund vencedor inesperado"; return 1; }
+    E_WIN_ID=$(grep '^RPC:' "$RUN/sessions/$W.out" | tail -1 | awk -F'|' '{print $5}')
+    [[ "$E_WIN_ID" =~ ^[0-9a-f-]{36}$ ]] || { fail "$sc: ID do refund vencedor inválido"; return 1; }
+  elif [ "$kind" = d ] && [ "$want_w" = LINK_OK ]; then
     grep -q '^LINK SQLSTATE 00000 ' "$RUN/sessions/$W.out" || { fail "$sc: link do vencedor inesperado"; return 1; }
   else
     has_line "$W" "RPC:$want_w" && grep -q '^RES SQLSTATE 00000 ' "$RUN/sessions/$W.out" || { fail "$sc: vencedor inesperado"; return 1; }
@@ -232,6 +252,12 @@ SQL
       echo "$ev" | grep -q "^WAIT|$LP|transactionid|ShareLock|granted=false|rel=-|xid=$wx|" &&
       echo "$ev" | awk -F'|' '$1=="HELD_L" && $2=="tuple" && $4 ~ /^rel=(public\.)?companies$/ {ok=1} END{exit !ok}' ||
       { fail "$sc: trial não esperou pelo lock da linha companies detido pelo vencedor"; return 1; }
+  elif [ "$kind" = e ]; then
+    local keyhash; keyhash=$(obs "refund-key-$sc" <<< "select (case when hashtext('marketplace_refund_idempotency') < 0 then hashtext('marketplace_refund_idempotency')::bigint + 4294967296 else hashtext('marketplace_refund_idempotency')::bigint end)||'|'||(case when hashtext('${W_ARGS[1]}') < 0 then hashtext('${W_ARGS[1]}')::bigint + 4294967296 else hashtext('${W_ARGS[1]}')::bigint end);") ||
+      { fail "$sc: observador falhou ao calcular a chave do advisory de idempotência"; return 1; }
+    local kc=${keyhash%%|*} ko=${keyhash#*|}
+    [ "$(echo "$ev" | grep -c '^WAIT|')" = 1 ] && echo "$ev" | grep -q "^WAIT|$LP|advisory|ExclusiveLock|granted=false|rel=-|xid=-|classid=$kc|objid=$ko|objsubid=2$" ||
+      { fail "$sc: concorrente não esperou no advisory da chave de idempotência"; return 1; }
   else
     local k; k=$(obs "advkey-$sc" <<< "with k as (select hashtextextended('marketplace_transfer:' || '${W_ARGS[3]}', 0) h) select ((h >> 32) & 4294967295)||'|objid='||(h & 4294967295) from k;") ||
       { fail "$sc: observador falhou (chave advisory)"; return 1; }
@@ -250,6 +276,16 @@ SQL
       { fail "$sc: link concorrente não retornou sucesso"; return 1; }
     send "$L" 'commit;'; send "$L" '\echo RES commit SQLSTATE :SQLSTATE'; send "$L" '\echo MARK:lcommitted'
     wait_mark "$L" lcommitted 15 && has_line "$L" 'RES commit SQLSTATE 00000' || { fail "$sc: commit do link concorrente sem confirmação"; return 1; }
+  elif [ "$kind" = e ] && [ "$want_err" = REFUND_REPLAY ]; then
+    has_line "$L" "RPC:pending|0|0|true|$E_WIN_ID" && grep -q '^RES SQLSTATE 00000 ' "$RUN/sessions/$L.out" ||
+      { fail "$sc: perdedor não recebeu replay idêntico do vencedor"; return 1; }
+    send "$L" 'commit;'; send "$L" '\echo RES commit SQLSTATE :SQLSTATE'; send "$L" '\echo MARK:lcommitted'
+    wait_mark "$L" lcommitted 15 && has_line "$L" 'RES commit SQLSTATE 00000' || { fail "$sc: commit do replay sem confirmação"; return 1; }
+  elif [ "$kind" = e ] && [ "$want_err" = IDEMPOTENCY_KEY_CONFLICT ]; then
+    has_line "$L" 'RES SQLSTATE P0001 LAST_ERROR P0001 IDEMPOTENCY_KEY_CONFLICT' && ! grep -q '^RPC:' "$RUN/sessions/$L.out" ||
+      { fail "$sc: perdedor não recebeu IDEMPOTENCY_KEY_CONFLICT"; return 1; }
+    send "$L" 'rollback;'; send "$L" '\echo RES rollback SQLSTATE :SQLSTATE'; send "$L" '\echo MARK:rolledback'
+    wait_mark "$L" rolledback 15 && has_line "$L" 'RES rollback SQLSTATE 00000' || { fail "$sc: rollback do conflito sem confirmação"; return 1; }
   elif [ "${want_err#OK:}" != "$want_err" ]; then
     has_line "$L" "RPC:${want_err#OK:}" && grep -q '^RES SQLSTATE 00000 ' "$RUN/sessions/$L.out" ||
       { fail "$sc: perdedor não retornou exatamente RPC:${want_err#OK:}"; return 1; }
@@ -401,7 +437,8 @@ SQL
   SBPID[$S]=${s%%|*} SBSTART[$S]=${s#*|}
   [[ "${SBPID[$S]}" =~ ^[0-9]+$ ]] || { fail "$SC: PID do backend ausente"; return 1; }
   echo "$S backend_pid=${SBPID[$S]} backend_start=${SBSTART[$S]}" >> "$RUN/sessions/index.txt"
-  has_line "$S" "ID:service_role|postgres|read committed|$app|lock_timeout=20s" || { fail "$SC: papel/isolamento/app inesperados"; return 1; }
+  local expected_db=${NF_LAB_DATABASE:-postgres} expected_user=${NF_LAB_DB_USER:-postgres}
+  has_line "$S" "ID:service_role|$expected_db|$expected_user|read committed|$app|lock_timeout=20s" || { fail "$SC: papel/isolamento/app inesperados"; return 1; }
 
   # 1) conflito financeiro real da 0089 (FAILED depois de DONE)
   send "$S" "select 'FIN:'||outcome||'|'||withdrawal_status from public.process_marketplace_transfer_webhook_event('$kf', 'TRANSFER_FAILED', '$w', '$tr', null);"
@@ -441,6 +478,61 @@ select 'CHECK|capture_rows|'||count(*)||'|1' from public.marketplace_transfer_co
 select 'CHECK|capture_snapshot|'||local_link_state||':'||array_to_string(local_withdrawal_ids, ',')||':'||array_to_string(local_withdrawal_statuses, ',')||':'||array_to_string(local_link_bases, ',')||'|single:$w:completed:both' from public.marketplace_transfer_conflicts where provider_transfer_id = '$tr';
 select 'CHECK|capture_classes|'||event_key_class||':'||notification_id_class||':'||provider_transfer_id_class||'|accepted:accepted:accepted' from public.marketplace_transfer_conflicts where provider_transfer_id = '$tr';
 select 'CHECK|window_used|'||coalesce(sum(used), 0)||'|1' from public.marketplace_transfer_conflict_windows where window_seconds = $ws;
+SQL
+  log "RESULT[$SC]: PASS"
+}
+
+scenario_E() { # e1 replay idêntico; e2 mesma chave com motivo divergente
+  SC=$1; local seq=${1#e} c="$TOK-0000-4000-8000-0000000000${1#e}0"
+  local admin="$TOK-0000-4000-8000-00000000e${seq}01" vessel="$TOK-0000-4000-8000-00000000e${seq}02"
+  local tour="$TOK-0000-4000-8000-00000000e${seq}03" departure="$TOK-0000-4000-8000-00000000e${seq}04"
+  local client="$TOK-0000-4000-8000-00000000e${seq}05" reservation="$TOK-0000-4000-8000-00000000e${seq}06"
+  local payment="$TOK-0000-4000-8000-00000000e${seq}07" key="refund_${TOK}_${SC}" loser_reason=operator_cancellation before
+  [ "$SC" = e2 ] && loser_reason=customer_cancellation
+  E_ADMIN=$admin
+  log "===== $SC: mesma chave idempotente em duas sessões; segundo motivo=$loser_reason"
+  absent <<SQL || return 1
+select 'ABSENT|'||((select count(*) from public.companies where id='$c')
+  + (select count(*) from auth.users where id='$admin')
+  + (select count(*) from public.reservations where id='$reservation')
+  + (select count(*) from public.payments where id='$payment')
+  + (select count(*) from public.marketplace_refunds where idempotency_key='$key'));
+SQL
+  obs "fixture-$SC" > /dev/null <<SQL || { fail "$SC: fixture falhou"; return 1; }
+begin;
+insert into public.companies (id, name) values ('$c', 'Refund race $SC fictício');
+insert into auth.users (id, email, aud, role) values ('$admin', 'refund-${TOK}-${SC}@local.test', 'authenticated', 'authenticated');
+insert into public.profiles (id, company_id, role) values ('$admin', '$c', 'company_admin')
+  on conflict (id) do update set company_id = excluded.company_id, role = excluded.role;
+insert into public.vessels (id, company_id, name, type, official_capacity) values ('$vessel', '$c', 'Escuna fictícia $SC', 'escuna', 50);
+insert into public.tours (id, company_id, name, slug, active) values ('$tour', '$c', 'Passeio fictício $SC', 'refund-${TOK}-${SC}', true);
+insert into public.departures (id, company_id, tour_id, vessel_id, departs_at, capacity, status)
+  values ('$departure', '$c', '$tour', '$vessel', now() + interval '60 days', 40, 'agendada');
+insert into public.clients (id, company_id, name) values ('$client', '$c', 'Cliente fictício $SC');
+insert into public.reservations (id, company_id, departure_id, client_id, people_count, total_cents, status, source, outcome)
+  values ('$reservation', '$c', '$departure', '$client', 1, 15000, 'confirmada', 'manual', 'completed');
+insert into public.payments (id, company_id, reservation_id, status, amount_cents, operator_amount_cents)
+  values ('$payment', '$c', '$reservation', 'paid', 15000, 13000);
+insert into public.marketplace_ledger_entries (company_id, entry_type, bucket, amount_cents, reference_type, reference_id, reservation_id)
+  values ('$c', 'operator_blocked', 'blocked', 13000, 'payment', '$payment', '$reservation');
+commit;
+SQL
+  before=$(obs "refund-balance-before-$SC" <<< "select row(b.*)::text from public.get_marketplace_operator_balances('$c') b;") || { fail "$SC: saldo inicial não pôde ser lido"; return 1; }
+  [ -n "$before" ] || { fail "$SC: saldo inicial vazio"; return 1; }
+  W_ARGS=("$reservation" "$key" operator_cancellation)
+  L_ARGS=("$reservation" "$key" "$loser_reason")
+  if [ "$SC" = e1 ]; then
+    run_race "$SC" e ignored REFUND_REPLAY || return 1
+  else
+    run_race "$SC" e ignored IDEMPOTENCY_KEY_CONFLICT || return 1
+  fi
+  checks 6 <<SQL || return 1
+select 'CHECK|refund_count|'||count(*)||'|1' from public.marketplace_refunds where idempotency_key='$key';
+select 'CHECK|refund_reason|'||coalesce(max(reason_code),'null')||'|operator_cancellation' from public.marketplace_refunds where idempotency_key='$key';
+select 'CHECK|refund_status|'||coalesce(max(status),'null')||'|pending' from public.marketplace_refunds where idempotency_key='$key';
+select 'CHECK|refund_ledger_count|'||count(*)||'|2' from public.marketplace_ledger_entries l join public.marketplace_refunds r on r.id=l.reference_id where r.idempotency_key='$key' and l.reference_type='refund';
+select 'CHECK|refund_ledger_sum|'||coalesce(sum(l.amount_cents),0)||'|0' from public.marketplace_ledger_entries l join public.marketplace_refunds r on r.id=l.reference_id where r.idempotency_key='$key' and l.reference_type='refund';
+select 'CHECK|balance_unchanged|'||case when row(b.*)::text = '$before' then 'same' else 'changed' end||'|same' from public.get_marketplace_operator_balances('$c') b;
 SQL
   log "RESULT[$SC]: PASS"
 }
@@ -513,6 +605,7 @@ for sc in "${SCS[@]}"; do
     c2) scenario_C c2 'OK:service_role|repeated|2' ;;
     c3) scenario_C3 ;;
     d1|d2) scenario_D "$sc" ;;
+    e1|e2) scenario_E "$sc" ;;
   esac || exit 1
 done
 exit 0

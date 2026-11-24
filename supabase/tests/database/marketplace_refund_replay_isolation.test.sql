@@ -4,9 +4,12 @@
 -- numa transação revertida no fim. Roda só em Postgres local descartável.
 begin;
 create extension if not exists pgtap with schema extensions;
+-- As assertions execute after SET ROLE authenticated, grant only transient
+-- access to pgTAP's schema; the test transaction rolls this back at the end.
+grant usage on schema extensions to authenticated;
 set local search_path = public, extensions;
 
-select plan(17);
+select plan(19);
 
 -- ---------------------------------------------------------------------------
 -- Fixtures: empresa A e empresa B, cada uma com reserva paga e um pedido
@@ -88,40 +91,48 @@ set local request.jwt.claims to '{"sub":"5e000000-0000-4000-8000-0000000000a1","
 
 select throws_ok(
   $$select * from public.create_marketplace_refund_request('5e000000-0000-4000-8000-0000000001b1', 'pgtap-replay-key-B-0001', 'operator_cancellation')$$,
-  'P0001', 'IDEMPOTENCY_KEY_CONFLICT',
+  'P0001'::char(5), 'IDEMPOTENCY_KEY_CONFLICT',
   'admin A com chave de B e reserva de B: recusa sem devolver o pedido de B');
 select throws_ok(
   $$select * from public.create_marketplace_refund_request('5e000000-0000-4000-8000-0000000001a1', 'pgtap-replay-key-B-0001', 'operator_cancellation')$$,
-  'P0001', 'IDEMPOTENCY_KEY_CONFLICT',
+  'P0001'::char(5), 'IDEMPOTENCY_KEY_CONFLICT',
   'admin A com chave de B e reserva PRÓPRIA: recusa sem devolver o pedido de B');
 select throws_ok(
   $$select * from public.create_marketplace_refund_request('5e000000-0000-4000-8000-0000000001a2', 'pgtap-replay-key-A-0001', 'operator_cancellation')$$,
-  'P0001', 'IDEMPOTENCY_KEY_CONFLICT',
+  'P0001'::char(5), 'IDEMPOTENCY_KEY_CONFLICT',
   'admin A com chave própria e reservation_id incompatível: recusa, não faz replay');
 select throws_ok(
+  $$select * from public.create_marketplace_refund_request('5e000000-0000-4000-8000-0000000001a1', 'pgtap-replay-key-A-0001', 'customer_cancellation')$$,
+  'P0001'::char(5), 'IDEMPOTENCY_KEY_CONFLICT',
+  'admin A com mesma chave e reserva, mas motivo diferente: conflito');
+select throws_ok(
   $$select * from public.create_marketplace_refund_request('5e000000-0000-4000-8000-0000000001b1', 'pgtap-replay-key-NOVA-0001', 'operator_cancellation')$$,
-  'P0001', 'BOOKING_NOT_FOUND',
+  'P0001'::char(5), 'BOOKING_NOT_FOUND',
   'chave inexistente com reserva de B continua BOOKING_NOT_FOUND (regra anterior)');
 
 -- super_admin segue vinculado à própria empresa (regra existente)
 set local request.jwt.claims to '{"sub":"5e000000-0000-4000-8000-0000000000a2","role":"authenticated"}';
 select throws_ok(
   $$select * from public.create_marketplace_refund_request('5e000000-0000-4000-8000-0000000001b1', 'pgtap-replay-key-B-0001', 'operator_cancellation')$$,
-  'P0001', 'IDEMPOTENCY_KEY_CONFLICT',
+  'P0001'::char(5), 'IDEMPOTENCY_KEY_CONFLICT',
   'super_admin de A com chave e reserva de B: recusa (sem privilégio entre empresas)');
 select throws_ok(
   $$select * from public.create_marketplace_refund_request('5e000000-0000-4000-8000-0000000001a1', 'pgtap-replay-key-B-0001', 'operator_cancellation')$$,
-  'P0001', 'IDEMPOTENCY_KEY_CONFLICT',
+  'P0001'::char(5), 'IDEMPOTENCY_KEY_CONFLICT',
   'super_admin de A com chave de B e reserva própria: recusa');
+select throws_ok(
+  $$select * from public.create_marketplace_refund_request('5e000000-0000-4000-8000-0000000001a1', 'pgtap-replay-key-A-0001', 'operator_cancellation', 1500, 'override diferente')$$,
+  'P0001'::char(5), 'IDEMPOTENCY_KEY_CONFLICT',
+  'super_admin A com mesma chave e reserva, mas override legal diferente: conflito');
 
 -- staff continua sem acesso, e não descobre nada pela chave
 set local request.jwt.claims to '{"sub":"5e000000-0000-4000-8000-0000000000a3","role":"authenticated"}';
 select throws_ok(
   $$select * from public.create_marketplace_refund_request('5e000000-0000-4000-8000-0000000001a1', 'pgtap-replay-key-A-0001', 'operator_cancellation')$$,
-  'P0001', 'FORBIDDEN', 'staff: FORBIDDEN mesmo com chave e reserva da própria empresa');
+  'P0001'::char(5), 'FORBIDDEN', 'staff: FORBIDDEN mesmo com chave e reserva da própria empresa');
 select throws_ok(
   $$select * from public.create_marketplace_refund_request('5e000000-0000-4000-8000-0000000001b1', 'pgtap-replay-key-B-0001', 'operator_cancellation')$$,
-  'P0001', 'FORBIDDEN', 'staff: FORBIDDEN com chave de B');
+  'P0001'::char(5), 'FORBIDDEN', 'staff: FORBIDDEN com chave de B');
 
 reset role;
 select is((select md5(string_agg(t::text, '|' order by t.id)) from public.marketplace_refunds t),

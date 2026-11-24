@@ -64,6 +64,15 @@ observer)
       echo "WAIT|1200|transactionid|ShareLock|granted=false|rel=-|xid=900|classid=-|objid=-|objsubid=-"
       has wrong_trial_lock && rel=subscriptions || rel=companies
       echo "HELD_L|tuple|AccessExclusiveLock|rel=$rel|classid=-|objid=77" ;;
+    lockevidence-e*)
+      has wrong_refund_key_lock && k=67 || k=66
+      echo "T|2026-01-01 00:00:00+00"
+      echo "ACT|1100|$tag|postgres|idle in transaction|Client|ClientRead|blockers={}|xid=900"
+      echo "ACT|1200|$tag|postgres|active|Lock|advisory|blockers={1100}|xid=-"
+      echo "WAIT|1200|advisory|ExclusiveLock|granted=false|rel=-|xid=-|classid=55|objid=$k|objsubid=2"
+      echo "HELD_W|advisory|ExclusiveLock|rel=-|xid=-|classid=55|objid=66" ;;
+    refund-key-*) echo "55|66" ;;
+    refund-balance-before-*) echo "(0,0,0,0)" ;;
     fixture-*) echo "FIX|ok"; echo "SNAP|deadbeef" ;;
     absent-*) echo "ABSENT|0" ;;
     checks-*)
@@ -92,10 +101,23 @@ session)
     if [ -n "${hung:-}" ]; then [ "$line" = '\q' ] && { touch "$FAKE_DIR/sess-$app.closed"; exit 0; }; continue; fi
     case "$line" in
       "select 'SESS:'"*) [ "${app: -1}" = W ] && p=1100 || p=1200; echo "SESS:$p|2026-01-01 00:00:00+00" ;;
-      "select 'ID:'"*) echo "ID:service_role|postgres|read committed|$app|lock_timeout=20s" ;;
+      "select 'ID:'"*)
+        if [[ "$app" == *-e1-* || "$app" == *-e2-* ]]; then echo "ID:authenticated|postgres|postgres|read committed|$app|lock_timeout=20s"
+        else echo "ID:service_role|postgres|postgres|read committed|$app|lock_timeout=20s"; fi ;;
       "select 'RPC:'"*)
         if has hang; then hung=1; continue; fi
-        if [[ "$line" == *grant_staging_trial* ]]; then
+        if [[ "$line" == *create_marketplace_refund_request* ]]; then
+          if [ "${app: -1}" = W ]; then
+            echo "RPC:pending|0|0|false|90000000-0000-4000-8000-000000000001"; SQLSTATE=00000
+          else
+            for _ in $(seq 1 150); do [ -f "$FAKE_DIR/committed-$base" ] || [ -f "$FAKE_DIR/released-$base" ] && break; sleep 0.2; done
+            if [[ "$base" == *-e2 ]]; then
+              echo "ERROR:  P0001: IDEMPOTENCY_KEY_CONFLICT"; SQLSTATE=P0001 LAST_SQLSTATE=P0001 LAST_MSG=IDEMPOTENCY_KEY_CONFLICT
+            else
+              echo "RPC:pending|0|0|true|90000000-0000-4000-8000-000000000001"; SQLSTATE=00000
+            fi
+          fi
+        elif [[ "$line" == *grant_staging_trial* ]]; then
           if [ "${app: -1}" = W ]; then echo "RPC:service_role|granted"; SQLSTATE=00000
           else
             for _ in $(seq 1 150); do [ -f "$FAKE_DIR/committed-$base" ] || [ -f "$FAKE_DIR/released-$base" ] && break; sleep 0.2; done

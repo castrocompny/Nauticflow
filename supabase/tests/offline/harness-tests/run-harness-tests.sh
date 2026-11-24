@@ -63,7 +63,7 @@ group_tap() {
 # ---------------------------------------------------------------- comum aos runners
 SIMENV() { # dir_evidências dir_fake modo
   local d=$1 f=$2 m=$3; shift 3
-  env -u NF_LAB_CONTEXT -u NF_LAB_ENDPOINT -u NF_LAB_CONTAINER -u NF_LAB_CONTAINER_ID -u NF_LAB_VOLUME -u NF_LAB_CONFIRM \
+  env -u NF_LAB_CONTEXT -u NF_LAB_ENDPOINT -u NF_LAB_CONTAINER -u NF_LAB_CONTAINER_ID -u NF_LAB_VOLUME -u NF_LAB_CONFIRM -u NF_LAB_DATABASE -u NF_LAB_DB_USER \
       NF_HARNESS_SIMULATE=1 NF_SIM_CLIENT="$FAKE" NF_EVIDENCE_ROOT="$d" FAKE_DIR="$f" FAKE_MODE="$m" \
       FAKE_OBS_FAIL_TAG="${FAKE_OBS_FAIL_TAG:-*}" "$@"
 }
@@ -127,6 +127,15 @@ group_seq() {
   env NF_HARNESS_SIMULATE=1 NF_SIM_CLIENT="$FAKE" NF_EVIDENCE_ROOT="$C/ev" FAKE_DIR="$C/fake" NF_LAB_CONFIRM=x \
     bash "$H/run-sequential.sh" "t1=$sql" > "$C/stdout" 2>&1
   expect "seq: simulação + alvo real ao mesmo tempo => exit 2" "$?" 2
+
+  local target_var
+  for target_var in NF_LAB_DATABASE NF_LAB_DB_USER; do
+    newcase "s-ambig-$target_var"
+    env NF_HARNESS_SIMULATE=1 NF_SIM_CLIENT="$FAKE" NF_EVIDENCE_ROOT="$C/ev" FAKE_DIR="$C/fake" "$target_var=postgres" \
+      bash "$H/run-sequential.sh" "t1=$sql" > "$C/stdout" 2>&1
+    expect "seq: simulação com $target_var definido => exit 2" "$?" 2
+    expect "seq: simulação com $target_var => nenhuma chamada" "$(ncalls)" 0
+  done
 
   newcase s-inrepo
   env NF_HARNESS_SIMULATE=1 NF_SIM_CLIENT="$FAKE" NF_EVIDENCE_ROOT="$H" FAKE_DIR="$C/fake" \
@@ -216,9 +225,28 @@ group_conc() {
   grep -qx 'commit;' "$(ls "$C"/fake/sess-*-c3-S.in)" && bad "conc: c3 rollback não confirmado => nenhuma captura confirmada" || ok "conc: c3 rollback não confirmado => nenhuma captura confirmada"
   expect "conc: c3 rollback não confirmado => sessão fechada" "$(all_closed)" closed
 
+  # e1/e2: serialização global pela chave idempotente da 0091
+  newcase e-refund; conc_run "" --scenarios e1,e2
+  expect "conc: e1,e2 simulados => exit 0" "$?" 0
+  expect "conc: e1,e2 simulados => RESULT PASS" "$(result_of)" PASS
+  expect "conc: e1,e2 => sessões fechadas e processos encerrados" "$(all_closed)" closed
+  grep -q 'create_marketplace_refund_request' "$C"/fake/sess-*-e1-W.in &&
+    grep -q 'create_marketplace_refund_request' "$C"/fake/sess-*-e1-L.in &&
+    grep -q 'customer_cancellation' "$C"/fake/sess-*-e2-L.in &&
+    ok "conc: 0091 testa replay igual e conflito de motivo concorrente" || bad "conc: chamadas da 0091 ausentes"
+  grep -qx 'commit;' "$(ls "$C"/fake/sess-*-e1-L.in)" &&
+    grep -qx 'rollback;' "$(ls "$C"/fake/sess-*-e2-L.in)" &&
+    ok "conc: replay concorrente confirma; conflito divergente reverte" || bad "conc: commit/rollback dos cenários 0091 incorretos"
+
+  newcase e-key-lock; conc_run wrong_refund_key_lock --scenarios e1
+  expect "conc: e1 bloqueio em outra chave => exit 1" "$?" 1
+  expect "conc: e1 bloqueio em outra chave => RESULT FAIL" "$(result_of)" FAIL
+  expect "conc: e1 bloqueio em outra chave => sessões fechadas" "$(all_closed)" closed
+  [ -n "$(find "$C/fake" -maxdepth 1 -type f -name 'committed-*' -print -quit)" ] && bad "conc: lock errado => vencedor não faz commit" || ok "conc: lock errado => vencedor não faz commit"
+
   newcase c-int
   (
-    unset NF_LAB_CONTEXT NF_LAB_ENDPOINT NF_LAB_CONTAINER NF_LAB_CONTAINER_ID NF_LAB_VOLUME NF_LAB_CONFIRM
+    unset NF_LAB_CONTEXT NF_LAB_ENDPOINT NF_LAB_CONTAINER NF_LAB_CONTAINER_ID NF_LAB_VOLUME NF_LAB_CONFIRM NF_LAB_DATABASE NF_LAB_DB_USER
     export NF_HARNESS_SIMULATE=1 NF_SIM_CLIENT="$FAKE" NF_EVIDENCE_ROOT="$C/ev" FAKE_DIR="$C/fake" FAKE_MODE=hang FAKE_OBS_FAIL_TAG='*'
     exec bash "$H/run-concurrency.sh" --scenarios a1
   ) > "$C/stdout" 2>&1 &
@@ -234,7 +262,7 @@ group_conc() {
   expect "conc: SIGTERM => sessões fechadas e processos encerrados" "$(all_closed)" closed
 
   local args
-  for args in "" "--scenarios" "--scenarios zz" "--scenarios c4" "--scenarios c1,c1" "--scenarios c3,c3" "--scenarios a1,a1" "--scenarios a1 extra" "--foo" \
+  for args in "" "--scenarios" "--scenarios zz" "--scenarios c4" "--scenarios c1,c1" "--scenarios c3,c3" "--scenarios e3" "--scenarios e1,e1" "--scenarios a1,a1" "--scenarios a1 extra" "--foo" \
               "--scenarios a1," "--scenarios ,a1" "--scenarios a1,,b1" "--scenarios ," "--scenarios a1,b1,"; do
     newcase "c-args-$((npass + nfail))"
     # shellcheck disable=SC2086

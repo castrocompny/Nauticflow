@@ -1,9 +1,11 @@
 # Biblioteca comum dos runners offline da 0089. Fonte via `source`.
 # Não cria, inicia, reseta nem para banco/container: só usa um alvo já ativo,
 # identificado e confirmado explicitamente (ver supabase/tests/README.md).
-HARNESS_VERSION=2
+HARNESS_VERSION=3
 H=${H:?}
-REPO=$(git -C "$H" rev-parse --show-toplevel 2>/dev/null) || { echo "PARE: $H não está num repositório git" >&2; exit 2; }
+GIT_H=$H
+if command -v cygpath >/dev/null 2>&1; then GIT_H=$(cygpath -am "$H") || { echo "PARE: não foi possível normalizar o caminho Git do runner" >&2; exit 2; }; fi
+REPO=$(git -C "$GIT_H" rev-parse --show-toplevel 2>/dev/null) || { echo "PARE: $H não está num repositório git" >&2; exit 2; }
 TAPCHECK="$H/lib/tapcheck.awk"
 FAILED= INTERRUPTED= STATUS= RUN= TOK= RUN_ID=
 REASONS=()
@@ -28,17 +30,19 @@ config_validate() {
   case "$root/" in "$repo"/*) usage_die "NF_EVIDENCE_ROOT não pode ficar dentro do repositório" ;; esac
   if [ "${NF_HARNESS_SIMULATE:-}" = 1 ]; then
     [ -n "${NF_SIM_CLIENT:-}" ] && [ -f "$NF_SIM_CLIENT" ] || usage_die "simulação exige NF_SIM_CLIENT (arquivo)"
-    for v in NF_LAB_CONTEXT NF_LAB_ENDPOINT NF_LAB_CONTAINER NF_LAB_CONTAINER_ID NF_LAB_VOLUME NF_LAB_CONFIRM; do
+    for v in NF_LAB_CONTEXT NF_LAB_ENDPOINT NF_LAB_CONTAINER NF_LAB_CONTAINER_ID NF_LAB_VOLUME NF_LAB_CONFIRM NF_LAB_DATABASE NF_LAB_DB_USER; do
       [ -z "${!v:-}" ] || usage_die "alvo ambíguo: simulação com $v definido"
     done
     MODE=simulated
   else
     [ -z "${NF_HARNESS_SIMULATE:-}" ] || usage_die "NF_HARNESS_SIMULATE só aceita 1"
     [ -z "${NF_SIM_CLIENT:-}" ] || usage_die "alvo ambíguo: NF_SIM_CLIENT fora de simulação"
-    for v in NF_LAB_CONTEXT NF_LAB_ENDPOINT NF_LAB_CONTAINER NF_LAB_CONTAINER_ID NF_LAB_VOLUME NF_LAB_CONFIRM; do
+    for v in NF_LAB_CONTEXT NF_LAB_ENDPOINT NF_LAB_CONTAINER NF_LAB_CONTAINER_ID NF_LAB_VOLUME NF_LAB_CONFIRM NF_LAB_DATABASE NF_LAB_DB_USER; do
       [ -n "${!v:-}" ] || usage_die "alvo real exige $v"
     done
     [[ "$NF_LAB_CONTAINER_ID" =~ ^[0-9a-f]{64}$ ]] || usage_die "NF_LAB_CONTAINER_ID deve ser o ID completo (64 hex)"
+    [[ "$NF_LAB_DATABASE" =~ ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$ ]] || usage_die "NF_LAB_DATABASE deve ser um nome PostgreSQL simples (1–63 caracteres)"
+    [[ "$NF_LAB_DB_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$ ]] || usage_die "NF_LAB_DB_USER deve ser um role PostgreSQL simples (1–63 caracteres)"
     [ "$NF_LAB_CONFIRM" = "$NF_LAB_CONTAINER_ID" ] || usage_die "NF_LAB_CONFIRM deve repetir NF_LAB_CONTAINER_ID (confirmação explícita do laboratório)"
     MODE=real
   fi
@@ -64,12 +68,12 @@ client_exec() {
   if [ "$MODE" = simulated ]; then exec "$NF_SIM_CLIENT" "$1" "$2"; fi
   local opts=(-X -At); [ "$1" = session ] || opts+=(-q -v ON_ERROR_STOP=1)
   exec docker --context "$NF_LAB_CONTEXT" exec -i -e PGAPPNAME="$2" "$NF_LAB_CONTAINER_ID" \
-    psql "${opts[@]}" -U postgres -d postgres
+  psql "${opts[@]}" -U "$NF_LAB_DB_USER" -d "$NF_LAB_DATABASE"
 }
 client() ( client_exec "$@" )
 client_desc() {
   if [ "$MODE" = simulated ]; then echo "$NF_SIM_CLIENT <script|observer|session> <application_name>"
-  else echo "docker --context $NF_LAB_CONTEXT exec -i -e PGAPPNAME=<application_name> $NF_LAB_CONTAINER_ID psql -X -At [-q -v ON_ERROR_STOP=1 em script/observer] -U postgres -d postgres"; fi
+  else echo "docker --context $NF_LAB_CONTEXT exec -i -e PGAPPNAME=<application_name> $NF_LAB_CONTAINER_ID psql -X -At [-q -v ON_ERROR_STOP=1 em script/observer] -U $NF_LAB_DB_USER -d $NF_LAB_DATABASE"; fi
 }
 
 # obs <tag>: SQL do stdin, como owner, em sessão própria. Guarda SQL exato,
@@ -90,7 +94,7 @@ obs() {
 lab_preflight() {
   local p=$RUN/provenance/lab.txt
   if [ "$MODE" = simulated ]; then echo "SIMULATED: nenhum alvo real; cliente=$NF_SIM_CLIENT" > "$p" || nowrite lab.txt; return; fi
-  local d=(docker --context "$NF_LAB_CONTEXT") ep id fmt line
+  local d=(docker --context "$NF_LAB_CONTEXT") ep id fmt line dbout
   ep=$(docker context inspect "$NF_LAB_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>&1) || { fail "contexto Docker indisponível: $ep"; return 1; }
   [ "$ep" = "$NF_LAB_ENDPOINT" ] || { fail "endpoint '$ep' difere de '$NF_LAB_ENDPOINT'"; return 1; }
   { echo "context=$NF_LAB_CONTEXT endpoint=$ep"
@@ -108,6 +112,9 @@ lab_preflight() {
   case "$line" in *"|status=running|"*) ;; *) fail "container não está running; o harness não inicia bancos"; return 1 ;; esac
   "${d[@]}" exec "$NF_LAB_CONTAINER_ID" psql --version >> "$p" 2>&1 || { fail "psql indisponível no container"; return 1; }
   obs server-version <<< "select version();" >> "$p" || { fail "observador falhou (versão)"; return 1; }
+  dbout=$(obs selected-database <<< "select 'DATABASE|'||current_database();") || { fail "observador falhou (database)"; return 1; }
+  [ "$dbout" = "DATABASE|$NF_LAB_DATABASE" ] || { fail "banco observado '$dbout' difere de NF_LAB_DATABASE=$NF_LAB_DATABASE"; return 1; }
+  echo "database=$dbout" >> "$p"
 }
 
 # ---- proveniência ------------------------------------------------------------
@@ -134,6 +141,7 @@ provenance_capture() {
     echo "SIMULATED: catálogo não capturado" > "$P/applied-evidence.txt" || nowrite applied-evidence.txt; return
   fi
   catalog_capture
+  catalog_capture_0091
 }
 
 # assinatura esperada (formato regprocedure, sem schema) de cada função da 0089
@@ -194,6 +202,37 @@ SQL
       fi
     done; } > "$P/applied-evidence.txt" || { nowrite applied-evidence.txt; return; }
   [ $mism = 0 ] || { fail "funções da 0089 no alvo diferem da worktree/assinatura esperada (ver applied-evidence.txt)"; return 1; }
+}
+
+# Prova independente do corpo da RPC 0091 usada nos cenários e1/e2.
+catalog_capture_0091() {
+  local P=$RUN/provenance mig="$REPO/supabase/migrations/0091_marketplace_refund_replay_isolation.sql"
+  local body="$P/body-create_marketplace_refund_request-0091.txt" lines got want
+  ( set -o pipefail; tr -d '\r' < "$mig" | awk -v out="$body" '
+    /^create or replace function public[.]create_marketplace_refund_request[(]/ { found = 1 }
+    /^as [][$][$]$/ && found { on = 1; next }
+    /^[$][$];$/ && on { on = 0; found = 0; next }
+    on { print > out }' ) || { nowrite body-create_marketplace_refund_request-0091.txt; return 1; }
+  [ -s "$body" ] || { fail "corpo da 0091 ausente na extração"; return 1; }
+  want=$( { printf '\n'; cat "$body"; } | md5sum | cut -c1-32) || { fail "hash local da 0091 falhou"; return 1; }
+  obs refund-function-0091 > "$P/catalog-function-0091.txt" <<'SQL' || { fail "observador falhou (função 0091)"; return 1; }
+select 'FN|'||p.oid::regprocedure||'|owner='||pg_get_userbyid(p.proowner)||'|secdef='||p.prosecdef||'|config='||coalesce(p.proconfig::text,'-')||'|acl='||coalesce(p.proacl::text,'-')||'|md5='||md5(p.prosrc)
+  from pg_proc p where p.oid = 'public.create_marketplace_refund_request(uuid,text,text,integer,text)'::regprocedure;
+SQL
+  lines=$(awk -F'|' '$1 == "FN" && $2 ~ /create_marketplace_refund_request/ { print }' "$P/catalog-function-0091.txt")
+  got=$(printf '%s\n' "$lines" | awk -F'|' '$1 == "FN" { sub(/^md5=/, "", $7); print $7 }')
+  {
+    echo "SOURCE supabase/migrations/0091_marketplace_refund_replay_isolation.sql sha256=$(sha256sum < "$mig" | cut -c1-64) head=$(git -C "$REPO" rev-parse HEAD)"
+    echo "HISTORY igualdade do prosrc não prova histórico de aplicação nem os demais comandos da migration."
+    if [ -n "$lines" ] && [ "$(printf '%s\n' "$lines" | wc -l)" = 1 ] && [ "$want" = "$got" ]; then
+      echo "MATCH create_marketplace_refund_request(uuid,text,text,integer,text) md5=$got"
+      echo "RECORDED $(printf '%s\n' "$lines" | cut -d'|' -f2-6)"
+    else
+      echo "MISMATCH assinatura/corpo local diverge do catálogo: repo_md5=$want catalog=[$(printf '%s' "$lines" | cut -d'|' -f2,7)]"
+      fail "função 0091 no alvo difere da worktree (ver catalog-function-0091.txt)"
+    fi
+  } > "$P/applied-evidence-0091.txt" || { nowrite applied-evidence-0091.txt; return 1; }
+  [ -n "$lines" ] && [ "$(printf '%s\n' "$lines" | wc -l)" = 1 ] && [ "$want" = "$got" ] || return 1
 }
 
 # ---- sessões residuais: só nomes desta execução -------------------------------

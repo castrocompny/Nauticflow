@@ -587,6 +587,40 @@ build. A diferença `BOOKING_NOT_FOUND` × `IDEMPOTENCY_KEY_CONFLICT` pode
 revelar a existência de uma chave, sem devolver dados do pedido; risco
 residual aceito pelo usuário nesta versão (ver `TASKS.md`).
 
+### Revalidação local adicional (`feat/transfer-conflict-capture-local`, 2026-11-24)
+
+- Correção ainda **não commitada** no checkout: a RPC agora obtém advisory
+transaction lock global por `idempotency_key` antes da leitura de replay; após
+a vencedora confirmar, a concorrente compara empresa, reserva e parâmetros,
+retornando replay legítimo ou `IDEMPOTENCY_KEY_CONFLICT`, em vez de escapar
+como unique violation.
+- O teste pgTAP foi ampliado para 19 assertions, incluindo diferenças de motivo
+e override. Compatibilidade com pgTAP 1.3.3: o código SQLSTATE é tipado como
+`char(5)` em `throws_ok`; a concessão de `USAGE` em `extensions` para
+`authenticated` ocorre dentro da transação do teste e é revertida pelo
+`ROLLBACK`.
+- Resultado: pgTAP **19/19** em `nf_race_0091_d`; corrida real do runner
+`e1,e2` **PASS** em PostgreSQL 17.6. `e1` recebeu o mesmo refund em replay;
+`e2` esperou pelo advisory da chave e recebeu `P0001
+IDEMPOTENCY_KEY_CONFLICT`. Uma refund, dois lançamentos de ledger com soma
+zero, saldo inalterado; nenhum provedor financeiro foi chamado.
+- O runner verificou o `prosrc` da função 0091 contra a worktree e registrou
+`MATCH`; evidências em
+`%LOCALAPPDATA%/Temp/nf-real-concurrency-0091-final-20261124T012956Z/conc-20261124T012957Z-b1b45b6b/`
+(rodada final, horários em UTC). Os hashes das fontes e do harness dessa rodada
+foram conferidos contra os arquivos atuais, sem divergências.
+Fixtures foram commitadas somente no banco isolado e o volume foi preservado.
+Harness simulado completo após a última mudança: **233 verificações, 0 falhas**
+(`nf-harness-0091-final2-20261124T013021Z`, resultado registrado no terminal).
+O encerramento limpo do container `nf-pgtap-0091-race-20261124-d-db` não foi
+confirmado: na retomada, a API local do Docker estava indisponível. Isso não
+invalida o PASS registrado, mas deixa o estado atual do laboratório desconhecido;
+não iniciar o Docker nem alterar outros containers automaticamente.
+- Limite: o banco veio do dump estrutural local de 2026-11-07, não da cadeia
+integral (0083–0088 continuam ausentes). Isso não valida produção, staging,
+Asaas, integração HTTP ou migration remota; não autoriza merge, commit, push,
+deploy nem operação financeira.
+
 ## Laboratório preservado -- não tocar
 
 O ensaio de 2026-10-26 usou `D:/Projetos/_recovery/nf-pgtap-0089-20261026`
@@ -776,7 +810,7 @@ echo "OK: ensaio $PID concluído; container parado, volume e diretório preserva
 - Corridas entre sessões (DONE x FAILED, mesmo transfer id em dois saques) não
   são exercitadas aqui; ver `offline/` abaixo.
 
-## Laboratório offline 0089/0090/0092 (`offline/`)
+## Laboratório offline 0089/0090/0091/0092 (`offline/`)
 
 Runners para um Postgres **já preparado e já em execução** (chain + bootstrap
 aplicados antes, fora do harness). O harness nunca cria, inicia, reseta, para
@@ -786,15 +820,15 @@ nem reaplica migrations/grants. Só fala com o alvo via `docker exec ... psql`.
   para na primeira falha. Ex.: os três de `database/` ligados à 0089 e
   `offline/sql/aux_0089_service_role.test.sql` (RPC chamada sob
   `service_role`, com controle negativo de INSERT direto no ledger).
-- `run-concurrency.sh --scenarios a1,a2,b1,b2,c1,c2,c3,d1,d2` -- duas sessões `psql`
-  independentes (vencedor/perdedor, READ COMMITTED, `set local role
-  service_role`) + observador owner. Exige ver a concorrente bloqueada pelo
-  vencedor **no recurso esperado** antes do commit: a: xid + tuple em
-  `marketplace_withdrawals`; b: advisory do transfer id; c: advisory de captura
-  `(20038, 90)`; d: espera no xid do vencedor e tuple em `companies`. A/B usam
-  `event_keys` distintas. O resultado/rollback/commit esperado é conferido por cenário.
-  Fixtures fictícias novas por execução (token aleatório) são **commitadas** no
-  laboratório e preservadas.
+- `run-concurrency.sh --scenarios a1,a2,b1,b2,c1,c2,c3,d1,d2,e1,e2` -- duas sessões `psql`
+  independentes (vencedor/perdedor, READ COMMITTED, papel definido por cenário)
+  + observador owner. Exige ver a concorrente bloqueada pelo vencedor **no
+  recurso esperado** antes do commit: a: xid + tuple em `marketplace_withdrawals`;
+  b: advisory do transfer id; c: advisory de captura `(20038, 90)`; d: espera no
+  xid do vencedor e tuple em `companies`; e: advisory de duas chaves da
+  idempotência do refund. A/B usam `event_keys` distintas. O resultado/rollback/
+  commit esperado é conferido por cenário. Fixtures fictícias novas por execução
+  (token aleatório) são **commitadas** no laboratório e preservadas.
 - `--scenarios c1,c2` (0090, captura de conflitos): política singleton gravada
   com capacidade 1 e `window_seconds` único por execução/cenário (janela nova).
   O perdedor tem de esperar no advisory de duas chaves `(20038, 90)`
@@ -819,11 +853,22 @@ nem reaplica migrations/grants. Só fala com o alvo via `docker exec ... psql`.
   vencimento de 168 horas e uma auditoria com motivo/duração. As fixtures são
   commitadas e preservadas somente no laboratório local. A validação do runner
   com fake não substitui executar estes cenários contra Postgres.
+- `--scenarios e1,e2` (0091, criação de pedido de reembolso): as sessões usam
+  `authenticated` e claims de um admin fictício da empresa; o perdedor precisa
+  aguardar no advisory lock calculado a partir da chave idempotente. `e1` repete
+  a mesma chave/reserva/motivo e exige o mesmo ID com `is_replay=true`; `e2`
+  concorre com motivo divergente e exige `P0001 IDEMPOTENCY_KEY_CONFLICT` e
+  rollback. O observador verifica uma única refund, dois lançamentos de refund
+  com soma zero e saldo do operador inalterado. Não chama o provedor de pagamento;
+  fixtures ficam commitadas no laboratório local. O harness fake valida só o
+  controle do runner, não a RPC nem o comportamento do PostgreSQL.
 
 Alvo (todas obrigatórias; faltou uma, o runner recusa antes de agir):
 `NF_LAB_CONTEXT`, `NF_LAB_ENDPOINT`, `NF_LAB_CONTAINER`, `NF_LAB_CONTAINER_ID`
-(64 hex), `NF_LAB_VOLUME`, `NF_LAB_CONFIRM` (= repetição do ID, confirmação
-explícita) e `NF_EVIDENCE_ROOT` (absoluto, existente, fora do repositório).
+(64 hex), `NF_LAB_VOLUME`, `NF_LAB_DATABASE` e `NF_LAB_DB_USER` (nomes simples
+confirmados),
+`NF_LAB_CONFIRM` (= repetição do ID, confirmação explícita) e `NF_EVIDENCE_ROOT`
+(absoluto, existente, fora do repositório).
 O runner recusa nome que resolva para outro ID, `network` diferente de `none`,
 porta publicada, volume divergente e container parado.
 
@@ -878,16 +923,23 @@ esperada e o mesmo md5. Owner/ACL ficam em linhas `RECORDED`: são registrados,
 não comparados. A linha `HISTORY` lembra que isso não prova o histórico de
 aplicação nem os demais comandos da migration.
 
+`applied-evidence-0091.txt` faz comparação separada do `prosrc` de
+`create_marketplace_refund_request(uuid,text,text,integer,text)` com o corpo da
+função extraído da migration 0091 da **worktree**. Exige uma assinatura e um md5
+iguais; owner/ACL e contexto da função são registrados no catálogo, não
+comparados. Igualdade do corpo não prova que a migration inteira ou os grants
+foram aplicados, nem que a cadeia anterior está completa.
+
 Testes do harness (sem banco; cliente simulado):
 `HARNESS_TEST_WORK=<dir novo> offline/harness-tests/run-harness-tests.sh all`
-(grupos `tap`, `seq`, `conc`, `trial`, `evid`, `close`, `catalog`; `conc` inclui `c1`/`c2`
-e um caso em que o perdedor espera em outro advisory, que precisa reprovar; e
-`c3` com dois negativos: captura aceita na transação abortada e rollback não
-confirmado, ambos precisam reprovar. `trial` cobre d1/d2, bloqueio ausente,
-lock em relação incorreta e argumentos inválidos, sempre com cliente simulado.)
-`catalog_capture` continua comparando só as funções da 0089; `0030`, `0090`, `0092`
-e o pgTAP do trial entram em `sources.sha256`, que identifica os arquivos-fonte,
-mas não compara suas definições com o catálogo do banco. `evid` injeta falha de
+(grupos `tap`, `seq`, `conc`, `trial`, `evid`, `close`, `catalog`; `conc` inclui `c1`/`c2`,
+`c3`, `d1`/`d2`, `e1`/`e2` e negativos para bloqueios em recurso/chave errados;
+`trial` cobre d1/d2, bloqueio ausente, lock em relação incorreta e argumentos
+inválidos, sempre com cliente simulado.)
+`catalog_capture` compara as funções da 0089; `catalog_capture_0091` confere o
+corpo da RPC de refund. `0030`, `0090`, `0092` e os testes pgTAP entram em
+`sources.sha256`, que identifica os arquivos-fonte, mas não compara as
+respectivas definições com o catálogo do banco. `evid` injeta falha de
 gravação plantando um diretório no caminho de destino dentro do run
 descartável do teste (não enche disco nem muda permissões). `catalog` roda o
 `catalog_capture` real contra a migration da worktree, só com o observador

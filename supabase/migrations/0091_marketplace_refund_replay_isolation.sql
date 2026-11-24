@@ -7,9 +7,9 @@
 -- reserva -- um company_admin/super_admin de uma empresa recebia id, status e
 -- valores de pedido de outra empresa (ou de outra reserva própria).
 --
--- Correção: o replay só acontece se o pedido existente pertence à empresa
--- autenticada E à reserva pedida; senão IDEMPOTENCY_KEY_CONFLICT, sem devolver
--- dados e sem efeito (a recusa ocorre antes de travas, cálculo e inserts).
+-- O replay só acontece se o pedido existente pertence à empresa autenticada,
+-- à reserva pedida e aos mesmos parâmetros de motivo e override legal; senão
+-- IDEMPOTENCY_KEY_CONFLICT, sem devolver dados nem criar efeito.
 -- Não basta ignorar o pedido e seguir criando outro: a chave é única global.
 --
 -- Mesma assinatura, SECURITY DEFINER, search_path, grants e regra de papéis da
@@ -83,17 +83,28 @@ begin
 
   v_cancelled_by_type := case when v_role = 'super_admin' then 'admin' else 'operator' end;
 
-  -- replay ANTES de qualquer trava/cálculo -- mesmo padrão de release
+  -- A idempotency_key tem unicidade GLOBAL. Serializar por ela antes de
+  -- consultar o registro garante que uma chamada concorrente só avalie replay
+  -- após a vencedora confirmar; sem isso, ambas podem observar ausência e a
+  -- perdedora escapar como unique_violation bruta no INSERT.
+  perform pg_advisory_xact_lock(hashtext('marketplace_refund_idempotency'), hashtext(p_idempotency_key));
+
+  -- replay só após a trava da chave -- mesmo padrão de release
   -- (0053/hardening).
-  select r.id, r.status, r.customer_refund_cents, r.operator_deduction_cents, r.company_id, r.reservation_id
+  select r.id, r.status, r.customer_refund_cents, r.operator_deduction_cents,
+         r.company_id, r.reservation_id, r.reason_code,
+         r.legal_override_percent_bp, r.legal_override_reason
     into v_existing
     from public.marketplace_refunds r
     where r.idempotency_key = p_idempotency_key;
 
   if found then
-    -- chave é única GLOBAL: só é replay do MESMO pedido (empresa + reserva).
+    -- chave é única GLOBAL: só é replay do mesmo pedido e parâmetros.
     if v_existing.company_id is distinct from v_company_id
-       or v_existing.reservation_id is distinct from p_reservation_id then
+       or v_existing.reservation_id is distinct from p_reservation_id
+       or v_existing.reason_code is distinct from p_reason_code
+       or v_existing.legal_override_percent_bp is distinct from p_legal_override_percent_bp
+       or v_existing.legal_override_reason is distinct from p_legal_override_reason then
       raise exception 'IDEMPOTENCY_KEY_CONFLICT';
     end if;
     return query select v_existing.id, v_existing.status, v_existing.customer_refund_cents, v_existing.operator_deduction_cents, true;
