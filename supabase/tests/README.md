@@ -3,7 +3,11 @@
 Os testes de `database/` rodam só num Postgres local descartável. Nada aqui
 valida produção, staging ou um projeto Supabase novo. O teste
 `database/staging_trial_atomic_grant.test.sql` declara plano de 27 asserções para
-ACL, elegibilidade, auditoria e rollback; ainda não foi executado. Os cenários
+ACL, elegibilidade, auditoria e rollback. O registro da sessão anterior informa
+27/27 no laboratório `nf-pgtap-lab-20261123-a`, com grants de plataforma
+exclusivos de teste e cadeia incompleta (0083–0088 ausentes; 0000b/0000c
+ignoradas naquele ensaio). Resultado histórico, não reexecutado nesta rodada
+documental; não prova equivalência com o remoto nem cadeia fiel. Os cenários
 `d1,d2` em `offline/run-concurrency.sh` cobrem ambas as ordens de concorrência
 com `link_asaas_subscription` (0030), mas os testes offline com cliente fake
 validam somente o comportamento do harness, não executam essas RPCs.
@@ -589,7 +593,8 @@ residual aceito pelo usuário nesta versão (ver `TASKS.md`).
 
 ### Revalidação local adicional (`feat/transfer-conflict-capture-local`, 2026-11-24)
 
-- Correção ainda **não commitada** no checkout: a RPC agora obtém advisory
+- Correção commitada LOCALMENTE em `07d7e70` e depois integrada por fast-forward
+à main local, sem push, deploy ou SQL remoto. A RPC obtém advisory
 transaction lock global por `idempotency_key` antes da leitura de replay; após
 a vencedora confirmar, a concorrente compara empresa, reserva e parâmetros,
 retornando replay legítimo ou `IDEMPOTENCY_KEY_CONFLICT`, em vez de escapar
@@ -613,9 +618,11 @@ Fixtures foram commitadas somente no banco isolado e o volume foi preservado.
 Harness simulado completo após a última mudança: **233 verificações, 0 falhas**
 (`nf-harness-0091-final2-20261124T013021Z`, resultado registrado no terminal).
 O encerramento limpo do container `nf-pgtap-0091-race-20261124-d-db` não foi
-confirmado: na retomada, a API local do Docker estava indisponível. Isso não
-invalida o PASS registrado, mas deixa o estado atual do laboratório desconhecido;
-não iniciar o Docker nem alterar outros containers automaticamente.
+confirmado. A API do Docker ficou indisponível na primeira conferência; na
+conferência posterior o container estava parado, exit 255 e sem OOM. Os últimos
+100 registros consultados não mostraram confirmação do shutdown final. Isso
+não invalida o PASS registrado nem prova corrupção; não reiniciar ou limpar o
+laboratório para alterar essa evidência. Recursos preexistentes não foram alterados.
 - Limite: o banco veio do dump estrutural local de 2026-11-07, não da cadeia
 integral (0083–0088 continuam ausentes). Isso não valida produção, staging,
 Asaas, integração HTTP ou migration remota; não autoriza merge, commit, push,

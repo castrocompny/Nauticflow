@@ -23,11 +23,19 @@ Código, migrations, testes, contrato da API e estado real da infraestrutura tê
 
 ## Estado técnico observado
 
-- Repositório: `D:\\Projetos\\Projeto Nauticflow\\Nauticflow`.
+- Checkout de integração: `D:/Projetos/_recovery/nauticflow-asaas-main-20261023`, main LOCAL em `07d7e70` após fast-forward autorizado de 21 commits desde `66553f9`. Não houve push, deploy ou SQL remoto nesta integração.
+- Worktree original: `D:/Projetos/Nauticflow`, branch `recovery/asaas-wip-20261023-173039`. Na integração estava em `cde4f8d`; depois foi observada em `d9da98763f5b58d1827efea0390f455bfcbf6a57`, status limpo. O usuário confirmou ser responsável pelo commit e push dessa branch; o reflog local registra commit em 2026-11-24 às 11:35:17 e `update by push` às 11:35:22 (-03:00), sem consulta remota nesta conferência. O commit adiciona somente `.serena/.gitignore` e `.serena/project.yml`; conteúdo não aberto, sem alterações em código da aplicação ou migrations nesse commit. São agora três commits exclusivos da branch WIP contra main, incluindo os dois snapshots anteriores; nenhum deles foi integrado nesta etapa. Preservar sem limpeza automática e não confundir localização canônica com branch aberta em cada worktree.
 - `package.json` confirma Next.js 16.3.x, React 19.1.x, Supabase, TypeScript e Tailwind; README/documentação antiga ainda citam Next 14/React 18 em partes.
-- O repositório tinha alterações locais não commitadas durante esta análise: `DOCUMENTACAO.md`, rota de reservas do marketplace, webhook Asaas e duas migrations novas. Não sobrescrever nem interpretar essas mudanças sem revisão do diff.
+- O inventário de alterações não commitadas da análise inicial é histórico, não estado atual. Os sete arquivos da correção final da 0091 foram commitados em `07d7e70`; esta sincronização documental foi preparada depois, com autorização específica para commit somente local, sem autorização de publicação.
 - A API pública tem contrato próprio em `docs/PUBLIC-API-CONTRACT.md`, incluindo campos, paginação, URLs assinadas, erros e timezone UTC.
 - Kong (2026-11-04): só o ensaio reduzido P2 real4 (Kong real + upstream fictício, sem Next, PostgREST ou banco) foi comprovado, com PASS dentro do escopo e das medições do harness. A P2 integrada não foi executada e o aceite integral da P1 continua pendente (encaminhamento IPv4). Detalhes e ressalvas em `supabase/tests/README.md`.
+
+## Marco local e limites de publicação
+
+- 0091: serialização por chave global antes do replay e comparação de empresa/reserva/motivo/override; validação local 19/19 pgTAP, `e1,e2` concorrentes PASS e 233 verificações do harness simulado. Ensaios sobre snapshot estrutural não demonstram a cadeia integral nem o estado remoto.
+- 0090: política `100/3600` aceita somente como planejamento. Davi é o responsável pelo plano inicial de conferência diária em planilha privada, sem ações financeiras; acompanhamento ainda não configurado. Falhas de captura podem continuar sem identificação do evento.
+- Migrations 0083–0088 ausentes; P1/P2 integrada, validação final da versão e gatilhos atuais de publicação continuam pendentes conforme `TASKS.md`. Nenhuma integração local ou PASS de teste autoriza produção.
+- AI Brain não foi consultado nem atualizado nesta rodada, pois acesso remoto permanece fora do escopo.
 
 ## Não registrar
 
