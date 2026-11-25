@@ -1,16 +1,121 @@
 # Testes de banco (pgTAP) -- ensaio local isolado
 
 Os testes de `database/` rodam só num Postgres local descartável. Nada aqui
-valida produção, staging ou um projeto Supabase novo. O teste
-`database/staging_trial_atomic_grant.test.sql` declara plano de 27 asserções para
-ACL, elegibilidade, auditoria e rollback. O registro da sessão anterior informa
-27/27 no laboratório `nf-pgtap-lab-20261123-a`, com grants de plataforma
-exclusivos de teste e cadeia incompleta (0083–0088 ausentes; 0000b/0000c
-ignoradas naquele ensaio). Resultado histórico, não reexecutado nesta rodada
-documental; não prova equivalência com o remoto nem cadeia fiel. Os cenários
-`d1,d2` em `offline/run-concurrency.sh` cobrem ambas as ordens de concorrência
-com `link_asaas_subscription` (0030), mas os testes offline com cliente fake
-validam somente o comportamento do harness, não executam essas RPCs.
+valida produção, staging ou um projeto Supabase novo. A execução mais recente
+das três suítes SQL e o build da main local estão no checkpoint abaixo; as
+demais seções preservam rodadas históricas e receitas, com datas e limites
+próprios. Nenhum teste foi reexecutado nesta edição documental de 2026-11-25.
+Os cenários `d1,d2` de concorrência real da 0092 com `link_asaas_subscription`
+(0030) continuam não executados; o PASS com cliente fake valida o harness,
+não essas RPCs. O PASS real `e1,e2` da 0091 pertence à rodada anterior descrita
+na seção de revalidação, não ao novo ensaio sequencial.
+
+## Checkpoint de validação local da main — 2026-11-24/25
+
+Fonte: `58fdcc8f120b8c9fc8210019b580610de7f7c3a4`, checkout
+`D:/Projetos/_recovery/nauticflow-asaas-main-20261023`. As três alterações
+documentais posteriores não modificam o executável ensaiado. Sem push,
+deploy, SQL remoto, chamada ao Asaas ou operação financeira real.
+
+### Aplicação e harness (2026-11-24)
+
+- Vitest: **18 arquivos, 410 testes aprovados**, com a barreira de rede de
+  `vitest.setup.ts`; aviso de configuração ESM/CommonJS, sem falha da suíte.
+- TypeScript: `--noEmit --incremental false`, exit 0.
+- ESLint completo: `--no-cache`, exit 0, zero erros/quatro avisos `<img>`.
+- Harness simulado `all`: **233 verificações, zero falhas**. Evidências
+  conferidas e copiadas para
+  `C:/Users/Davi Lima/AppData/Local/hermes/cache/scratch/nf-release-harness-20261124T201401Z-515/`.
+  Não é execução SQL ou prova de concorrência real.
+
+### Instalação nova e pgTAP sequencial (2026-11-24)
+
+- Laboratório aprovado: `nf-release-0090-0092-20261124-b-db`, volume novo
+  `nf-release-0090-0092-20261124-b-pgdata`; PostgreSQL 17.6 em `network=none`,
+  sem portas publicadas. Migradores reais Auth/Storage em imagens já em cache,
+  compartilhando somente o namespace do banco; dados/credenciais fictícios.
+- **85 arquivos de `supabase/migrations` selecionados e aplicados**, uma
+  transação por arquivo, retorno zero, incluindo 0090, 0091 e 0092 inteiras.
+  Seletor de nomes numéricos seguidos de `_`: `0000b_*`/`0000c_*` ficaram fora;
+  0032/0033 e 0083–0088 não constam na cadeia examinada. Bootstrap da plataforma,
+  revogação de defaults da receita e setup de teste são etapas separadas.
+  Não é uma reprodução fiel da cadeia de Production.
+- Suporte auxiliar: `setup/service_role_platform_grants.sql`, pgTAP em
+  `extensions`, `USAGE` nesse schema para `authenticated`/`service_role` e
+  `SELECT` em `admin_audit_log` para `service_role`. Esses grants permanecem
+  somente no laboratório; não são alterações de produto nem autorização remota.
+
+| Suíte exata da worktree | Asserções |
+| --- | ---: |
+| `marketplace_transfer_conflict_capture.test.sql` | **63/63** |
+| `marketplace_refund_replay_isolation.test.sql` | **19/19** |
+| `staging_trial_atomic_grant.test.sql` | **27/27** |
+
+- Coleta aprovada: plano TAP único, sequência completa, sem `not ok`, bailout,
+  TODO/SKIP ou stderr; hashes dos três testes conferidos. As transações de teste
+  terminaram em rollback; contagens verificadas ao final: companies, refunds,
+  ledger, conflicts, policy e audit, todas zero. Isso não remove os grants
+  auxiliares persistidos no laboratório.
+- Tentativa a preservada: bootstrap falhou antes das migrations de produto
+  porque o preparador usou TCP onde o servidor temporário exige o socket
+  `/var/run/postgresql`; container exit 2, sem confirmação de shutdown limpo.
+  Não houve reset/reutilização desse volume. No banco b, a primeira coleta
+  produziu 63 asserções aprovadas, mas o executor reprovou pelo NOTICE de pgTAP
+  já existente; FAIL preservado. A nova coleta usou
+  `SET client_min_messages=warning` só na sessão, com testes/produto intactos.
+- Verificação dos corpos: o transporte `subprocess` em modo texto no Windows
+  converteu LF em CRLF no stdin; os três hashes instalados correspondem às fontes
+  com essa transformação demonstrada, não ao hash bruto LF. Não declarar
+  igualdade byte a byte com a fonte LF nem atribuir essa diferença a edição SQL.
+- Banco b encerrado por `pg_ctl stop -m fast -w`, com log de shutdown e exit 0,
+  sem OOM; migradores também exit 0. Recursos antigos preservados por comparação
+  dos metadados de identidade/estado/mounts/rede. Isso não comprova imutabilidade
+  física integral dos volumes nem muda o histórico de encerramento do lab d.
+- Evidências:
+  `C:/Users/Davi Lima/AppData/Local/hermes/cache/scratch/nf-release-0090-0092-20261124/`:
+  `run-b/migration-manifest.json`, `run-b/apply/`, `run-b/test-only-support.sql`,
+  `verified-tests/results.json`, TAPs, `post-test-counts.txt`, `final-state.json`
+  e `shutdown-log.txt`. Não houve reexecução de concorrência ou HTTP nessa rodada.
+
+### Build isolado do mesmo commit (2026-11-25)
+
+- **BUILD PASS LOCAL**, exit 0: Next 16.3.6/Turbopack, Node 22.23.2, npm 10.9.8;
+  compilação, TypeScript e geração de páginas concluídos. **244 fontes**
+  conferidas contra o arquivo do commit, sem `.env`/`.serena` ou build anterior.
+- Dependências Linux do volume `nfnb-fec37981-work` montadas somente leitura
+  no preparador e copiadas para volume novo; `package.json`/lockfile iguais.
+  Sem pull, instalação ou download de pacotes. Sem credenciais reais.
+- Executor em rede interna, sem rota padrão ou portas; DNS sink sem
+  encaminhamento e proxy CONNECT com allowlist exclusiva de
+  `fonts.googleapis.com:443`/`fonts.gstatic.com:443`, sem interceptação TLS.
+  Gates positivos/negativos aprovados antes do build. As 17 conexões permitidas
+  e cinco recusadas do proxy incluem sondas; não equivalem a downloads únicos.
+- Rota `/api/webhooks/asaas` verificada nos manifestos e em
+  `server/app/api/webhooks/asaas/route.js`; `BUILD_ID=BC-ztvBPv58VqxOn74MC-`.
+  Houve 36 diagnósticos `DYNAMIC_SERVER_USAGE` por `cookies()`; rotas afetadas
+  classificadas como dinâmicas e build exit 0. Não houve `next start`, teste HTTP
+  ou demonstração do comportamento financeiro/runtime dessa versão.
+- Fechamento inicial incompleto: o keepalive do gate como PID 1 não tratou
+  SIGTERM. O resultado inicial foi preservado; após verificar o processo exato,
+  instalou-se handler normal por inspector em loopback, desconectado antes do
+  novo SIGTERM. Sem parada forçada. Na conferência final, os sete containers
+  próprios estavam `exited`, todos exit 0 e sem OOM; recursos preexistentes
+  preservados. Volume novo `nf-build-58fdcc8-20261125-a-work` mantido.
+- Evidências:
+  `C:/Users/Davi Lima/AppData/Local/hermes/cache/scratch/nf-build-58fdcc8-20261125/`:
+  `completion.json` (fechamento verificado), `result.json` (fechamento inicial
+  incompleto), `build.log`, `sources.json`, `artifacts.json` e `gates/`.
+  Essas pastas de cache local não são backup permanente.
+
+### Limites e gates ainda abertos
+
+Estes resultados fecham os escopos locais nomeados, não a publicação. Continuam
+abertos: revisão de integração/segurança e riscos P1/P2, concorrência real `d1,d2`,
+operação/visibilidade/recuperação da 0090 e gravação autorizada da política
+`100/3600`, tratamento explícito da 0092 de Staging na publicação, equivalência
+com o alvo e sequência controlada banco/aplicação considerando gatilhos de push.
+Não recriar migrations ausentes, alterar integrações/flags ou publicar por
+inferência de um PASS. Edição documental não exige repetir estes testes.
 
 ## `setup/` não é migration de produto
 
@@ -30,7 +135,7 @@ quando esses privilégios existem; não prova que um ambiente qualquer os tenha.
 
 As migrations 0083–0088 não constam neste checkout; a origem dessa lacuna não
 foi determinada.
-O ensaio aplica 0001–0082 e 0089. A 0090 foi aplicada sozinha, depois, só no
+O ensaio histórico dessa receita aplicou 0001–0082 e 0089. A 0090 foi aplicada sozinha, depois, só no
 laboratório offline `nf-bootstrap-offline-a01` (2026-10-29); desde então esse
 banco não tem mais o schema das rodadas anteriores. Na rodada 2 os objetos da
 0090 ali existentes foram atualizados por script local registrado (colunas
@@ -558,7 +663,7 @@ financeira.
 ## 0091 -- isolamento do replay de reembolso (`nf-0091-refund-20261109`, 2026-11-09/10 UTC)
 
 Evidências em `D:/Projetos/_recovery/nf-0091-refund-20261109/` (`logs/`,
-`apply/`, `tests/`). Correção só local (registro original feito antes do commit); estado atual: commitada LOCALMENTE em `daa2bd550f30975d805f0aa469630f986883fba7`, sem push nem aplicação remota.
+`apply/`, `tests/`). Registro histórico da implementação inicial: posteriormente commitada LOCALMENTE em `daa2bd550f30975d805f0aa469630f986883fba7`. A correção final `07d7e70`, a integração à main e a validação de `58fdcc8` estão nas seções posteriores/no checkpoint acima; este registro não descreve a fonte atual nem comprova aplicação remota.
 
 - Ambiente: três containers novos com imagens já em cache (sem pull):
   `-db` (`postgres:17.6.1.158`, network `none`) e os migradores reais
@@ -576,7 +681,7 @@ Evidências em `D:/Projetos/_recovery/nf-0091-refund-20261109/` (`logs/`,
   assertion mudou e não é correção de produto.
 - RED decisivo `red-2` (implementação da 0055): 12/17, falhas esperadas só
   em 3, 4, 5, 7 e 8 (`caught: no exception`). GREEN `green-1` (após 0091):
-  17/17. RED2 e GREEN usam o mesmo hash do teste atual (`47846ddf…`).
+  17/17. RED2 e GREEN usaram o mesmo hash do teste daquela rodada (`47846ddf…`), anterior à ampliação para 19 assertions; não é o hash do teste atual.
   Regressões após 0091: `marketplace_payment_received_exceptions` 22/22,
   `service_role_payments_privilege` 18/18. TAP estrito (`tapcheck.awk`), sem
   stderr nem sessões residuais.
