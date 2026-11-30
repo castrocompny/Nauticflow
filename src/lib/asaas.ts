@@ -1,14 +1,42 @@
 // Cliente HTTP mínimo pra API do Asaas. So roda no servidor (a chave nunca chega no navegador).
-
-const BASE_URL = process.env.ASAAS_API_URL ?? "https://api-sandbox.asaas.com/v3";
+import { providerReaisToCents } from "./provider-amount";
 
 type AsaasResult<T> = { ok: true; data: T } | { ok: false; error: string; status?: number };
 
+// Trava de ambiente: só os dois endpoints oficiais, comparados como texto
+// exato (sem new URL(), que normalizaria :443, "..", "\" etc.), e Produção só
+// sai quando a Vercel identifica Produção. Ausente/vazio = Sandbox; uma única
+// barra final é aceita. Qualquer outra URL é recusada antes do fetch.
+type AsaasTarget = { env: "sandbox" | "production"; baseUrl: string };
+const ASAAS_ENDPOINTS: Record<string, AsaasTarget["env"]> = {
+  "https://api-sandbox.asaas.com/v3": "sandbox",
+  "https://api.asaas.com/v3": "production",
+};
+const ASAAS_ENV_REFUSED = "Ambiente de pagamento indisponível.";
+
+function resolveAsaasTarget(): AsaasTarget | null {
+  const raw = process.env.ASAAS_API_URL?.trim() || "https://api-sandbox.asaas.com/v3";
+  const baseUrl = raw.endsWith("/") ? raw.slice(0, -1) : raw;
+  return Object.hasOwn(ASAAS_ENDPOINTS, baseUrl) ? { env: ASAAS_ENDPOINTS[baseUrl], baseUrl } : null;
+}
+
+// NODE_ENV é "production" em qualquer build (Preview incluso), então não serve.
+// VERCEL_TARGET_ENV divergente (ambiente customizado) nunca conta como Produção.
+function isProductionRuntime(): boolean {
+  const target = process.env.VERCEL_TARGET_ENV;
+  return process.env.VERCEL_ENV === "production" && (target === undefined || target === "production");
+}
+
 async function asaasFetch<T>(path: string, method: "GET" | "POST" | "DELETE", body?: unknown): Promise<AsaasResult<T>> {
+  const target = resolveAsaasTarget();
+  if (!target || (target.env === "production" && !isProductionRuntime())) {
+    return { ok: false, error: ASAAS_ENV_REFUSED };
+  }
+
   const apiKey = process.env.ASAAS_API_KEY;
   if (!apiKey) return { ok: false, error: "Integração com Asaas ainda não configurada." };
 
-  const res = await fetch(`${BASE_URL}${path}`, {
+  const res = await fetch(`${target.baseUrl}${path}`, {
     method,
     headers: {
       "Content-Type": "application/json",
@@ -154,8 +182,14 @@ export async function verifyAsaasPaymentSettled(params: {
   if (typeof payment.value !== "number") {
     return { ok: false, retryable: false, reason: "PAYMENT_VALUE_MISSING" };
   }
+  // não finito, negativo, fração de centavo ou acima do int do Postgres:
+  // resposta definitiva e inválida -- nunca arredonda para "caber".
+  const valueCents = providerReaisToCents(payment.value);
+  if (valueCents === null) {
+    return { ok: false, retryable: false, reason: "PAYMENT_VALUE_INVALID" };
+  }
 
-  return { ok: true, status: payment.status, valueCents: Math.round(payment.value * 100) };
+  return { ok: true, status: payment.status, valueCents };
 }
 
 // ============================================================================
@@ -325,15 +359,8 @@ export function getMarketplacePaymentsMode(): MarketplacePaymentsMode | null {
 // mode='production' com uma API_URL de sandbox (ou vice-versa) é uma
 // configuração inconsistente -- recusada, nunca corrigida silenciosamente
 // escolhendo um dos dois.
-function validateModeMatchesBaseUrl(mode: MarketplacePaymentsMode): string | null {
-  const looksLikeSandbox = BASE_URL.includes("sandbox");
-  if (mode === "production" && looksLikeSandbox) {
-    return "MARKETPLACE_PAYMENTS_MODE=production mas ASAAS_API_URL ainda aponta pro sandbox -- configuração inconsistente, recusado.";
-  }
-  if (mode === "sandbox" && !looksLikeSandbox) {
-    return "MARKETPLACE_PAYMENTS_MODE=sandbox mas ASAAS_API_URL não aponta pro sandbox -- configuração inconsistente, recusado.";
-  }
-  return null;
+function validateModeMatchesBaseUrl(mode: "sandbox" | "production"): string | null {
+  return resolveAsaasTarget()?.env === mode ? null : ASAAS_ENV_REFUSED;
 }
 
 function guardMarketplacePixCall(): { mode: MarketplacePaymentsMode } | { error: string } {

@@ -1,7 +1,12 @@
 # Testes de banco (pgTAP) -- ensaio local isolado
 
 Os testes de `database/` rodam só num Postgres local descartável. Nada aqui
-valida produção, staging ou um projeto Supabase novo.
+valida produção, staging ou um projeto Supabase novo. O teste
+`database/staging_trial_atomic_grant.test.sql` declara plano de 27 asserções para
+ACL, elegibilidade, auditoria e rollback; ainda não foi executado. Os cenários
+`d1,d2` em `offline/run-concurrency.sh` cobrem ambas as ordens de concorrência
+com `link_asaas_subscription` (0030), mas os testes offline com cliente fake
+validam somente o comportamento do harness, não executam essas RPCs.
 
 ## `setup/` não é migration de produto
 
@@ -19,9 +24,568 @@ quando esses privilégios existem; não prova que um ambiente qualquer os tenha.
 
 ## Lacunas da chain
 
-As migrations 0083–0088 originais foram perdidas e não existem no repositório.
-O ensaio aplica 0001–0082 e 0089. `0000b_*`/`0000c_*` são puladas pelo CLI
+As migrations 0083–0088 não constam neste checkout; a origem dessa lacuna não
+foi determinada.
+O ensaio aplica 0001–0082 e 0089. A 0090 foi aplicada sozinha, depois, só no
+laboratório offline `nf-bootstrap-offline-a01` (2026-10-29); desde então esse
+banco não tem mais o schema das rodadas anteriores. Na rodada 2 os objetos da
+0090 ali existentes foram atualizados por script local registrado (colunas
+`*_class`, checks, chave de agrupamento e função), não pela reaplicação do
+arquivo. `0000b_*`/`0000c_*` são puladas pelo CLI
 (nome fora do padrão).
+
+## 0090 em laboratório novo (`nf-0090-fresh-20261029-a01`, 2026-10-29)
+
+Pré-requisitos aplicados do zero, em banco novo e isolado (sem rede, sem
+portas): migrations do Auth e do Storage pelas próprias imagens, uma vez;
+`revoke-api-privileges.sql` (ordem inferida); as 82 migrations do checkout;
+`setup/service_role_platform_grants.sql`; a 0090 inteira (rc 0).
+
+- Primeira rodada: FAIL, 59/60 na suíte da 0090. O teste 45 procurava `bad`,
+  `chave@` e `aaaa…` no JSON da linha inteira, e um UUID aleatório terminado
+  em `…a4bade` casou com `%bad%`. Falso positivo do teste, não da migration.
+- Correção (só no teste): o predicado olha apenas `event_key`,
+  `notification_id` e `provider_transfer_id`, comparando com os valores exatos
+  que as fixtures enviam como inválidos/excessivos. Três controles novos
+  (UUID com `bad`, identificadores aceitos com `bad`, um vazamento plantado em
+  cada campo); plano 60 → 63.
+- Rodada oficial seguinte: PASS 63/63 (0090), 18/18, 22/22, 40/40 e 17/17.
+  Corpo da RPC (md5 `aae74be0daa44c7d31c03241e1c47fd6`), catálogo e contagens
+  iguais antes e depois; a 0090 não mudou.
+- O FAIL e o diagnóstico ficam preservados junto do PASS nas evidências do
+  laboratório.
+- Evidências da rodada aprovada:
+  `D:/Projetos/_recovery/nf-0090-fresh-20261029-a01/round-t45-20261029T182603Z-afdc72eb/`.
+- Encerramento registrado naquela execução: `pg_ctl stop -m fast -w` como
+  `postgres` (`stop.txt`; o rc 137 do `docker exec` veio do container parar
+  com o exec aberto); o log contém `received fast shutdown request` e
+  `database system is shut down`; estado final do container `exited`, exit 0,
+  sem OOM. Container `nf-0090-fresh-20261029-a01-db` e volume
+  `nf-0090-fresh-20261029-a01-pgdata` preservados (nenhuma remoção;
+  `final-resources.txt` lista os containers, o volume consta montado em
+  `preflight.txt`).
+
+Aquele laboratório prova só o banco local: não cobre HTTP/PostgREST, a rota, o
+Asaas nem equivalência com o Supabase remoto (a rota com PostgREST real está na
+seção seguinte).
+
+## Prova local real da rota com PostgREST (`nf-0090-pgrst-…-990d319d`, 2026-10-30 UTC)
+
+Resultado registrado: **PASS** (funcional e encerramento). Evidências:
+`D:/Projetos/_recovery/nf-0090-pgrst-20261030T010017Z-990d319d/`
+(`MANIFEST.sha256`, 389 arquivos, sha256
+`73345af7b9d96f0471c85fb8a0e713c9269b4de85cd934aebdc3c7e524ba492e`; exclui
+`creds/`). Executado LOCALMENTE, com dados e credenciais fictícios; nada
+alcançou Asaas, produção, staging ou dinheiro.
+
+O que roda de verdade: `POST()` da rota do commit `184f453` (route.ts sha256
+`41ebef80…`) chamado diretamente com `Request` real → SDK
+`@supabase/supabase-js` → HTTP → PostgREST 16.1 → PostgreSQL 17.6. Substituídos
+só `security-log` (registro local) e `verifyAsaasPaymentSettled`/
+`revalidatePath` (falham se chamados; nenhuma chamada). Um adaptador de `fetch`
+aceita só a origem do PostgREST novo e remove `/rest/v1` (papel do Kong, **não
+testado**). Não é E2E do Next.js: não prova HTTP de entrada, roteamento,
+build nem deploy.
+
+Preparação:
+- 85 arquivos SQL com rc 0: `revoke-api-privileges.sql`, chain de 82
+  migrations conferida contra o HEAD, `setup/service_role_platform_grants.sql`
+  (grants de plataforma só de teste) e a 0090 aplicada uma única vez. Migradores
+  de Auth e Storage uma vez cada. Corpo da RPC da 0090: md5
+  `aae74be0daa44c7d31c03241e1c47fd6`.
+- `pg_hba` só do banco novo: linha `local all authenticator scram-sha-256`
+  (o container do Postgres não tem usuário `postgrest` para o mapa `peer`);
+  original preservado no container. O PostgREST autentica por senha pelo socket.
+- Ajuste registrado: o primeiro `docker create` do banco falhou com acesso
+  negado ao arquivo de credencial do próprio laboratório (restrição de ACL);
+  depois da correção da ACL desses arquivos o create passou (`logs/create.txt`).
+  O detalhe dos comandos de ACL não está nos artefatos do laboratório.
+
+Isolamento (`gate/GATE.txt`, antes de qualquer migration do produto):
+PostgreSQL sem rede; PostgREST e executor em rede nova `internal`, sem portas
+publicadas; sem `docker.sock` nem credenciais reais montadas. Controle positivo:
+HTTP 200 do PostgREST novo dentro da rede interna. Controle negativo: TCP direto
+(não a guarda de `fetch`) da rede interna para um alvo local exclusivo deu
+`ENETUNREACH`, e o mesmo alvo respondeu 200 pela rede dele. Sem rota padrão na
+rede interna. O DNS embutido do Docker não foi exercitado: não é prova
+universal de isolamento.
+
+Entregas (uma chamada `POST` cada, mesmo corpo `TRANSFER_FAILED` para saque
+fictício `completed`):
+- **A, sem política:** 0089 respondeu HTTP 400 `P0001`
+  `TERMINAL_OUTCOME_CONFLICT`; captura `P0001` `CONFLICT_CAPTURE_POLICY_MISSING`;
+  rota 422/corpo preservados, log de recusa, nada capturado.
+- **B, política de laboratório** (capacidade 5, janela de 365 dias): resposta
+  financeira antes do envio da captura; `recorded`, UUID, contagem 1,
+  argumentos exatos; fotografia `single`/`both`/`completed` visível em sessão
+  observadora independente; janela com 1 vaga.
+- **C, repetição:** `repeated`, mesmo UUID, contagem 2; só `occurrence_count`
+  e `last_observed_at` mudaram; fotografia inicial e vaga preservadas.
+- Nas três: saque, ledger e marcas iguais ao baseline; marca da tentativa
+  FAILED ausente; nenhum destino fora da allowlist.
+
+Exercitou só `TERMINAL_OUTCOME_CONFLICT` e a recusa por política ausente; não
+generalizar para os outros códigos. Fora desta prova: timeout/queda reais (o
+abort do cliente não prova cancelamento no banco), pré-checagem real,
+capacidade esgotada, Kong, Next.js. Política e credenciais do laboratório não
+são configuração de produção.
+
+Encerramento registrado: PostgREST e alvo negativo por SIGTERM (exit 0, sem
+OOM); PostgreSQL por `pg_ctl stop -m fast -w` como `postgres`, log com
+`database system is shut down`, container exit 0, sem OOM (o rc 137 do
+`docker exec` é separado do exit do container). Artefatos finais: 12
+containers encerrados, 2 volumes e 2 redes preservados; recursos preexistentes
+inalterados.
+
+## Build Next.js local do commit `0426a46` (`nf-next-build-net-…-fec37981`, 2026-11-01 UTC)
+
+As provas acima (Vitest com mocks e a rota com PostgREST) **não executaram o
+build**; isso continua verdadeiro para elas. O build foi executado depois,
+nesta rodada separada. Resultado registrado: **BUILD PASS LOCAL**. Evidências:
+`D:/Projetos/_recovery/nf-next-build-net-20261101T193119Z-fec37981/`
+(`SHA256SUMS`, 70 arquivos, sha256
+`2abfde554b4ed3949c4487005593435d430c44bb7cbe7bcf6517962a0768d296`). A rodada
+anterior, bloqueada por Engine parado, está em
+`nf-next-build-net-20261101T192537Z-66709870/`.
+
+Fonte e dependências:
+- Commit `0426a46fb288eeb1946e7f23551c7dc0c70efbe6`. 226 arquivos selecionados
+  (`src`, `public`, configs do Next/Tailwind/PostCSS/TS/Sentry e
+  `vitest.config.ts`; sem `.env*`, `.serena`, `supabase/`, `.next` ou
+  tsbuildinfo), 226/226 iguais aos blobs do commit. `package.json` `94e712c2…`
+  e `package-lock.json` `c4533bc64eba890d784d5a3861d0d7874faba59098540ac43164797dddb07717`
+  (blob LF), inalterado após a instalação.
+- Ajuste registrado: o primeiro `git archive` saiu com CRLF por
+  `core.autocrlf=true` do gitconfig do sistema; foi rejeitado (preservado como
+  `REJECTED-crlf-…`) e refeito com `-c core.autocrlf=false` (tar
+  `1d8000cdf7817feb616bab3e5c3e262be06c441de0993b237a254773a4306ab7`, LF)
+  antes do build.
+- Imagem em cache `postgres-meta:v0.97.0`, ID
+  `sha256:e7da2ab376a7ff7b1e0c8dc98176dddab1f3646dded244d74e26c4e50a1d58c2`,
+  `--pull never`. Runtime medido: Node 22.23.2, npm 10.9.8, Linux x64, glibc 2.36.
+- `npm ci --ignore-scripts --no-audit --no-fund`: rc 0, 573 pacotes, lockfile
+  preservado, bindings GNU confirmados (`@next/swc-linux-x64-gnu` 16.3.6,
+  sharp, lightningcss, rolldown).
+
+Build (`npm run build`): Next 16.3.6/Turbopack, rc 0, sem OOM; compilação e
+verificação TypeScript concluídas; `.next` ausente antes da execução e
+artefatos com horário dentro da janela do build. `BUILD_ID`
+`rKqwMfItH6YYn6vFDdYOU`. A rota `/api/webhooks/asaas` consta nos quatro
+manifestos exportados (`app-path-routes-manifest.json`,
+`server/app-paths-manifest.json`,
+`server/app/api/webhooks/asaas/route/app-paths-manifest.json`,
+`routes-manifest.json`) e no arquivo compilado
+`server/app/api/webhooks/asaas/route.js` (sha256
+`528cc02e369a03a1d5b08f45f3ccb7d7ce05edf5f6fd2926d6c73166636a5ef5`); cópias
+em `ev/artifacts/`. No ambiente só havia dois valores Supabase fictícios
+(`*.invalid`), `NEXT_TELEMETRY_DISABLED=1` e o proxy; sem credenciais reais
+nem token Sentry.
+
+Isolamento:
+- executor em rede `internal` nova, sem rota padrão, sem portas publicadas e
+  sem socket Docker;
+- proxy CONNECT próprio, em container separado do build, com política por fase
+  (nome e porta exatos antes de resolver, recusa de IP literal e de endereço
+  resolvido não público, TLS sem interceptação);
+- instalação: somente `registry.npmjs.org:443`; build: somente
+  `fonts.googleapis.com:443` e `fonts.gstatic.com:443`;
+- DNS do executor direcionado a um sink local (NXDOMAIN, sem encaminhamento);
+- controles positivos e negativos registrados em `ev/12-gate-prep.jsonl` e
+  `ev/18-gate-build.jsonl`. O autoteste do classificador do proxy deu FAIL na
+  primeira execução (bug do próprio script do laboratório), foi corrigido e
+  retestado com PASS antes de qualquer uso. Não é prova de isolamento
+  universal: conexão direta a IP literal falha por falta de rota, mas não fica
+  registrada.
+- Exceção de permissão: `NET_BIND_SERVICE` acrescentada só ao auxiliar de DNS
+  novo, para escutar na porta 53.
+
+Ressalvas: 36 diagnósticos `DYNAMIC_SERVER_USAGE` (uso de `cookies`) não
+impediram o build, e a tabela final classifica essas rotas como dinâmicas.
+Durante o build houve duas consultas DNS a `o1.ingest.sentry.io`, respondidas
+com NXDOMAIN, sem conexão. Presença nos manifestos não é teste HTTP: nenhum
+`next start`, requisição de entrada, Kong, deploy ou webhook. Vitest/pgTAP não
+foram rodados nesta rodada, e este PASS não se estende a eles.
+
+Encerramento: serviços por SIGTERM (exit 0) e executores de execução única
+terminados sozinhos. Preservados os 20 containers `nfnb-fec37981-*`, o volume
+`nfnb-fec37981-work` e as 2 redes. O inventário final registrou os sete
+containers preexistentes ativos; isso não atesta imutabilidade dos dados
+nem ausência de atividade nessas stacks.
+
+## Prova HTTP mínima de entrada e roteamento (`nf-next-http-…-7e830e47`, 2026-11-01 UTC)
+
+Resultado registrado: **PASS**, só para HTTP/roteamento e para os ramos não
+financeiros exercitados. Executado em 2026-11-01 UTC com o worktree em HEAD
+`93b15db`. O artefato executado é o build do `0426a46` (seção anterior),
+reaproveitado sem rebuild; os insumos do build são idênticos entre `0426a46` e
+`93b15db`. `BUILD_ID` `rKqwMfItH6YYn6vFDdYOU`, Next 16.3.6. Evidências:
+`D:/Projetos/_recovery/nf-next-http-20261101T203310Z-7e830e47/` (`SHA256SUMS`,
+55 arquivos conferidos, sha256
+`27b0d5016ab956b01145fc6efc49691a1a2b3ffd427ea4a2056c0c52d204346e`).
+
+Caminho exercitado: cliente HTTP (Node core, sem cookies, sem seguir
+redirects) → `npm run start` (`next start`, produção) → proxy → route module →
+handler. Isso vale só para os casos abaixo.
+
+Artefatos e cópia:
+- 27 checks de artefatos registrados como positivos (`ev/05-gateb.jsonl`),
+  feitos com o volume do build montado só para leitura. O proxy compilado é
+  `.next/server/middleware.js`, registrado como `/_middleware` de runtime
+  `nodejs`. O literal Supabase fictício está nas chamadas compiladas do proxy
+  e da rota, e `ASAAS_WEBHOOK_TOKEN` é lido em runtime.
+- Completude registrada: 644 referências de chunks em 100 stubs, sem arquivos
+  faltantes; a contagem não significa 644 chunks únicos.
+- Ressalva metodológica: o check `proxy:getUser-call-present` só procura a
+  string `getUser`, e o trecho registrado é uma mensagem do SDK, não o ponto
+  de chamada `auth.getUser()`. Não é prova independente da chamada nem de
+  execução do Auth. O comportamento do proxy é demonstrado pelas respostas
+  HTTP. Não houve teste de Auth com sessão.
+- Cópia para o volume novo `nfnh-7e830e47-run`, de onde o servidor executou.
+  Manifesto de conteúdo da árvore `/app` (inclusive `node_modules` e `.next`):
+  40.491 arquivos, 44 links (alvos registrados sem seguir, nenhum fora da
+  raiz) e 4.121 diretórios, sha256
+  `6d9f5e9a88ce58016882389b0a9f82759a0f38d3bcc68d77e01c0e3086cdef02`.
+  Original e cópia são idênticos antes e depois da execução; 226/226 fontes e
+  o lockfile conferem. A comparação cobre só essa árvore `/app`, não o volume
+  inteiro.
+
+Isolamento (14 checks de rede positivos, `ev/12-gates-eval.jsonl`):
+- rede nova `nfnh-7e830e47-int`, `internal`, sem saída, sem proxy, sem portas
+  publicadas e sem socket Docker;
+- cliente e servidor registraram ausência de rota padrão e IPv6 desligado;
+- TEST-NET:443 e gateway:80 foram sondados nos dois (`ENETUNREACH` e
+  `EHOSTUNREACH`); gateway:53 foi sondado só pelo cliente;
+- DNS do cliente e do servidor direcionado a um sink local (NXDOMAIN, sem
+  encaminhamento). Exceção de permissão: `NET_BIND_SERVICE` só no sink, para
+  a porta 53;
+- consultas DNS: 0 no startup, 5 nos gates (todas com prefixo
+  `nf-lab-gate-`), 0 durante a matriz e 0 depois dela.
+- Ausência de DNS, isoladamente, não comprova ausência universal de
+  conexões; considerar também os controles de rede registrados.
+
+Falha de preparação registrada: a primeira subida do servidor saiu com exit 1
+porque o npm recusou `/dev/null` usado ao mesmo tempo como `userconfig` e
+`globalconfig` ("double-loading config"). Isso ocorreu antes do Next iniciar,
+sem nenhuma requisição HTTP e sem consulta DNS. Foi corrigido com dois
+arquivos npmrc vazios e distintos, num container novo.
+
+Matriz (`ev/13-matrix.jsonl`, rc 0): **15 casos obrigatórios aprovados**,
+mais o caso K opcional aprovado.
+- 401 para token ausente ou incorreto (mesmo tamanho e tamanho diferente),
+  inclusive com JSON inválido sem token (autenticação antes do parse);
+- 200 `{"ok":true}` para os ramos não financeiros previstos (`{}` e o
+  marcador de laboratório `NF_LAB_NOT_AN_EVENT`, que não é evento do Asaas);
+- JSON inválido com token correto também retorna 200. É o comportamento atual
+  observado, não uma recomendação de contrato;
+- 405, com corpo vazio e sem `Allow`, para GET, PUT, PATCH, DELETE e HEAD;
+- OPTIONS 204, com `Allow: OPTIONS, POST`;
+- 404 para webhook inexistente;
+- 307 para `/login` em caminho protegido;
+- K opcional: 308 para a barra final.
+
+Nenhum `Cookie` enviado e nenhum `Set-Cookie` recebido. Os seis cabeçalhos de
+segurança estão presentes nas 15 respostas obrigatórias. Observação: o 308
+opcional veio sem esses seis cabeçalhos; fica registrado como observação, não
+como correção feita. O Sentry estava desabilitado, então os logs do handler
+não foram observáveis.
+
+Encerramento: o sink de DNS saiu com exit 0. O servidor saiu com exit 143
+após SIGTERM, sem OOM; isso não é prova de shutdown gracioso. Os dez
+containers novos estão parados, e o volume, a rede e as evidências estão
+preservados. O inventário final registrou os sete containers preexistentes
+ativos, o que não comprova imutabilidade dos dados deles.
+
+Alcance: não prova a integração HTTP completa conflito→captura da 0090, nem
+banco, PostgREST, Auth com sessão, Kong, TLS/CDN/Vercel, reenvio do Asaas,
+eventos financeiros ou produção. Vitest, pgTAP, typecheck, lint e build não
+foram repetidos nesta rodada.
+
+## P1 -- integração HTTP real até a captura 0090 (`nf-0090-http-p1-…-42d28f01`, 2026-11-02 UTC)
+
+Resultado: **PASS funcional; encaminhamento IPv4 não comprovado; aceite
+integral da P1 pendente.** Executado em 2026-11-02 UTC, HEAD `d5c2fa0`, com
+dados e credenciais fictícios. Evidências:
+`D:/Projetos/_recovery/nf-0090-http-p1-20261102T002755Z-42d28f01/`
+(`SHA256SUMS`, 457 arquivos, sha256
+`33e8ccbaa02b2857cf2b6267e8ec6ce397a1b50618f29d5e7d10cf17cdde35c2`; exclui
+`private/`).
+
+Build novo do HEAD `d5c2fa0`, distinto do build histórico do `0426a46`:
+`BUILD_ID` `vlzUBB8mKC14eIuiHZs5J`, Next 16.3.6/Turbopack, Node 22.23.2,
+npm 10.9.8.
+
+Caminho exercitado: cliente HTTP sem cookies → `next start` em produção →
+proxy → handler original → SDK Supabase → gateway HTTP próprio `/rest/v1`
+(remove o prefixo) → PostgREST 16.1 → PostgreSQL 17.6 pelo socket Unix →
+conflito da 0089 → captura da 0090 → resposta HTTP. Nesta prova não houve
+fetch shim nem chamada direta ao `POST()`. O gateway próprio **não é Kong** e
+não comprova equivalência de plataforma.
+
+Preparação e build:
+- 228 fontes exportadas, iguais aos blobs do commit.
+- Dependências Linux copiadas de `nfnb-fec37981-work` montado `:ro`, sem
+  `npm ci`: 39.251 arquivos, 42 links e 3.922 diretórios. Os manifestos são
+  iguais depois de uma normalização declarada dos prefixos de caminho e do
+  registro da raiz.
+- Build rc 0, sem OOM. A URL local do gateway está compilada no proxy e na
+  rota; a anon key compilada é fictícia e não é JWT. As credenciais fictícias
+  de serviço são fornecidas em runtime.
+- Gates do build 19/19 (`ev/12-bgates-eval.jsonl`). Artefatos: 17
+  verificações sem falha (`ev/15-gateb.jsonl`).
+- Saída externa autorizada só para as fontes Google, só no build: 15 túneis
+  (2 para googleapis e 13 para gstatic). Duas consultas a
+  `o1.ingest.sentry.io` foram respondidas com NXDOMAIN
+  (`ev/14-build-network-eval.json`).
+- Os auxiliares de egress foram encerrados antes do runtime.
+
+Banco e observação:
+- Banco novo. Auth e Storage foram preparados pelos migradores antes da chain.
+- Com o revoke prévio, 85 arquivos SQL com rc 0: as 82 migrations até a 0089,
+  os grants exclusivos de teste e a 0090, aplicada uma vez
+  (`ev/29-apply-summary.txt`). md5 do corpo da RPC 0090:
+  `aae74be0daa44c7d31c03241e1c47fd6`.
+- O preparador grava a fixture e a política; o observador é separado e faz
+  só leitura. Foram seis sessões `postgres` independentes, todas em
+  transação `READ ONLY` (`read_only=on` registrado em cada retrato), com PIDs
+  distintos (`ev/obs-*.out`). O acesso como `postgres`/owner valeu só para o
+  banco fictício do laboratório, sem alterar nenhuma policy do produto.
+
+Matriz (`ev/42-matrix-eval.jsonl`): quatro casos, 60 verificações sem falha.
+- **C0:** sem token → 401 `{"error":"unauthorized"}`; nenhuma requisição
+  chegou ao gateway.
+- **A, B e C** responderam 422 `{"error":"unprocessable_marketplace_event"}`,
+  com o mesmo corpo de entrada nos três. Nenhum `Cookie` foi enviado e nenhum
+  `Set-Cookie` foi recebido em nenhum dos quatro casos.
+- **A:** 422. Sequência no gateway: GET de correlação 200; 0089 → 400 `P0001`
+  `TERMINAL_OUTCOME_CONFLICT`; 0090 → 400 `P0001`
+  `CONFLICT_CAPTURE_POLICY_MISSING`. Captura, janela e política vazias.
+- **Preparação:** a política de laboratório (5 vagas, 31.536.000 s) foi
+  inserida só pelo preparador. No retrato seguinte, antes de executar B, CF
+  e WIN ainda estavam vazios.
+- **B:** 422. A 0090 respondeu `recorded`, contagem 1, fotografia
+  `single`/`both`/`completed`, uma vaga usada.
+- **C:** 422. A 0090 respondeu `repeated`, mesmo UUID, contagem 2. Só o
+  contador e a última observação mudaram, e a janela continuou com uma vaga.
+- Em todos os casos: saque, ledger e marcas iguais ao baseline e
+  `MFAILED=0`. O log de acesso do PostgREST tem 9 requisições, todas do
+  gateway com o papel `service_role` (`ev/45-pgrst-access-matrix.txt`).
+
+Topologia de runtime:
+- `net-client`: cliente, Next e sink de DNS;
+- `net-app`: Next, gateway e sink de DNS;
+- `net-rest`: gateway e PostgREST;
+- PostgreSQL sem rede, acessado pelo socket;
+- todas as redes internas, sem portas publicadas;
+- dois sinks de DNS separados, os únicos com `NET_BIND_SERVICE`;
+- gates de runtime 36/36 na rodada 2 (`ev/r2/38-gates-eval.jsonl`), que é a
+  referência final, feita depois da correção do IPv6.
+- Os controles negativos foram testados por origem, IP e porta (por exemplo
+  cliente → gateway:8000, Next → PostgREST:3000, TEST-NET:443 e os gateways
+  das bridges). A conclusão é limitada aos pares de origem, IP e porta
+  efetivamente testados.
+- Zero consultas DNS durante a matriz não prova ausência universal de
+  conexões.
+
+**Lacuna material -- encaminhamento IPv4 não comprovado.**
+- O probe (`lab/scripts/probe.js`) coletou rotas e IPv6, mas não leu
+  `ip_forward` nem `conf/*/forwarding`. O avaliador
+  (`lab/scripts/eval-gates-r2.js`) não verificou encaminhamento IPv4. Por
+  isso, os 36/36 não cobrem esse requisito do pedido operacional.
+- Uma conferência posterior (metadados Docker filtrados) registrou que o
+  `HostConfig.Sysctls` dos containers originais do Next e do gateway tinha
+  só o ajuste de IPv6, sem nenhuma configuração explícita de encaminhamento
+  IPv4. Isso é configuração, não medição do valor efetivo durante a
+  execução.
+- Conclusão: o encaminhamento IPv4 histórico **não está comprovado**, e o
+  PASS funcional não equivale ao aceite integral da P1. Não se infere o valor
+  (0 ou 1) pelos padrões do kernel ou da VM, e não se afirma escape ou contato
+  externo por falta dessa medição. Criar containers agora mediria outra
+  execução e não recuperaria a informação que faltou.
+
+Ocorrências de harness (sete, todas corrigidas sem alterar o produto):
+1. caminho Windows no gate B;
+2. pgsodium: chave fictícia montada somente leitura;
+3. extração deslocada do heredoc do schema;
+4. `env -i` no migrador do Storage;
+5. ajuste de IPv6 (rodada 2 dos gates);
+6. campos deduzidos incorretamente no avaliador. A correção usou as mesmas
+   evidências, sem recoletar dados nem reenviar os casos;
+7. credenciais fictícias ecoadas em logs de init salvos: dois logs públicos
+   foram sanitizados, com três substituições por `<redacted:TIPO>`
+   (`ev/47-redaction.txt`).
+
+As tentativas falhas e os artefatos rejeitados foram preservados. Os valores
+fictícios brutos continuam em `private/` e nos logs Docker preservados dos
+containers db2 e db3.
+
+Encerramento (`ev/43-shutdown.txt`):
+- PostgreSQL: parado por `pg_ctl stop -m fast -w`. O container saiu com
+  exit 0 e `OOMKilled=false`, e o log registra "database system is shut
+  down".
+- O `rc 137` foi da sessão `docker exec` que rodou o `pg_ctl`, não do
+  container.
+- Next: exit 143, que não prova shutdown gracioso.
+- Demais serviços finais de runtime (gateway, pgrst2, rdns-client2 e
+  rdns-app2): SIGTERM, exit 0.
+
+Preservação final (`ev/44-final-verify.txt`):
+- Os quatro manifestos `lab/out/build-app.manifest`,
+  `lab/out/build-app-final.manifest`, `lab/out/run-app.manifest` e
+  `lab/out/run-app-final.manifest` são iguais, sha256 comum
+  `95cf34f229a3482fb28dac0d5649f3c777da4c408b90e2834ad1f7c2586b2a17`.
+- Eles correspondem à árvore medida, com 40.491 arquivos, 44 links e 4.121
+  diretórios, e não provam imutabilidade do volume inteiro.
+- A origem `node_modules` também confere com o manifesto registrado.
+
+Inventário final gravado em `ev/48-final-inventory.txt`, no momento da
+execução (não é uma nova inspeção do daemon):
+- 47 containers novos, parados;
+- 8 volumes e 5 redes preservados;
+- os sete containers preexistentes registrados ativos, sem atestar
+  imutabilidade dos dados deles.
+
+Alcance -- continua sem prova:
+- Kong/equivalência de plataforma (P2);
+- Auth com sessão e cookies; TLS, CDN e Vercel;
+- reenvio do Asaas;
+- política de produção e quem a grava; ordem de rollout; revisão de
+  segurança;
+- timeout e queda reais, pré-checagem real, capacidade esgotada e demais
+  códigos. A exigência dessa cobertura adicional depende da avaliação de
+  risco e da revisão de segurança; esta classificação não dispensa os testes
+  que elas exigirem nem autoriza publicar.
+Vitest, pgTAP, typecheck e lint não foram rodados nesta rodada.
+
+## P2 reduzida -- Kong real com upstream fictício (`nf-p2-kong-real4-…-5dfcd0dc`, 2026-11-04 UTC)
+
+Resultado: **PASS do ensaio reduzido real4 corroborado pelas evidências
+salvas, dentro do escopo e das medições do harness.** Não é a P2 integrada.
+
+Escopo: Kong real (imagem `public.ecr.aws/supabase/kong:2.8.1`, id
+`sha256:1b53405d…f6d`) com o bloco `rest-v1` do template do Supabase CLI
+renderizado com valores fictícios, um upstream fictício e um cliente (Node
+da imagem postgres-meta, id `sha256:e7da2ab3…8c2`, sem executar o servidor
+dela). Sem Next.js, SDK, PostgREST, banco ou Auth nesta rodada. Uma única
+invocação do executor (`harness/run.mjs`, retorno 0, 18:45:40Z→18:45:47Z),
+com no máximo uma criação e uma partida por papel.
+
+Artefatos:
+- pasta `D:/Projetos/_recovery/nf-p2-kong-real4-20261104T184348Z-5dfcd0dc/`,
+  runId `5dfcd0dc`;
+- `MANIFEST-conference.sha256` (81 entradas, exclui `restricted/`) sha256
+  `6b19fb14e64dee277fefb8ad6c37e8062030b638ce2a61f356f855de4e95f89e`;
+- `public/MANIFEST-public.sha256` (manifesto do executor, 5 entradas) sha256
+  `be28e0914d48601276e10e9f38ce5783ef78e6afe9d25f92d1bb10c24a21c7b0`;
+- baseline das fontes: `nf-p2-kong-config-compat-20261104T012108Z-f24febc5`
+  (`MANIFEST-public.sha256` sha256
+  `aa32cab8f55f613aa15e97b3503fa185dc936251de59e539c51272b20378481d`); as 52
+  cópias e as 15 fontes de runtime conferem por hash.
+
+Preparação, distinta da matriz real:
+- regressão offline com guard, Docker falso e relógio virtual
+  (`node --import ./test/guard.mjs --test --test-reporter=tap test/*.test.mjs`):
+  192/192, 0 skips, retorno 0, guard 0 nas 18 linhas;
+- `tools/prepare.mjs` (sha256 `3ad86188…dd50`): `prepare-ok`, retorno 0,
+  autoteste do sanitizador 48 → 0;
+- sonda de fontes: 15 arquivos de runtime idênticos à baseline, 0 acertos,
+  `prepareInRuntimeSet=false`, controle negativo detectado.
+
+Configuração verificada nos containers novos (inspect, `mismatches=[]` nos
+três): healthcheck `NONE`, rootfs somente leitura, `cap-drop ALL`,
+`no-new-privileges`, log `none`, restart `no`, sem portas publicadas;
+upstream em `network none`, Kong e cliente no namespace do upstream novo;
+binds somente leitura com origem na pasta nova; tmpfs do Kong conforme o
+planejado; `KONG_ENV` conferido em memória.
+
+Matriz (cliente, Kong e upstream só no loopback):
+- CTRL0, CTRL1 e CTRL2 PASS; gate de namespace PASS antes e depois da matriz
+  (só `lo`, sem rotas IPv4, listeners só em `127.0.0.1:19090` e `:8000`);
+- T1–T4: 200 com resposta `test_only` do upstream, cada um encaminhado
+  exatamente uma vez. No T1 o critério específico é `no-apikey-forwarded`,
+  além dos checks comuns de encaminhamento; o Authorization vazio após trim
+  foi registrado como observação e não é condição do PASS;
+- T5: 404 do Kong, sem encaminhamento;
+- T6: OPTIONS 200 com CORS, sem encaminhamento;
+- contagens no upstream: CTRL0–CTRL2 e T1–T4 exatamente uma vez cada.
+
+Encerramento salvo (`public/results.json`):
+- cliente: saída natural, exit 0;
+- Kong: SIGQUIT, exit 0, `OOMKilled=false`;
+- upstream: SIGTERM depois dos dependentes, exit 0, `OOMKilled=false`;
+- ledger completo, coletores DONE, sem pendências e sem escalada registrada.
+
+Preservação, nos inventários gravados durante a execução (não é inspeção
+atual): 122 → 125 containers, só os três IDs próprios acrescentados, linhas
+preexistentes preservadas, redes e volumes iguais nos registros comparados.
+
+Ressalvas mantidas:
+- **DNS no desligamento:** o log sanitizado do Kong registra `[crit] … could
+  not reschedule DNS resolver timer: process exiting` depois do SIGQUIT e do
+  início do desligamento, com término posterior exit 0. Ressalva de
+  desligamento sem impacto observado nos casos desta execução. Não se afirma
+  ausência geral de erros nem que a mensagem seja sempre inofensiva.
+- **Encaminhamento IPv4:** os snapshots do namespace (antes e depois)
+  registram `ipv4Forward="1"`; o campo é observação, não predicado do gate.
+  O PASS não significa forwarding desabilitado: o gate aprovou só seus
+  critérios efetivos, entre eles apenas loopback e ausência de rotas IPv4 nos
+  snapshots. Não se infere escape nem contato externo, e esta medição não se
+  transporta para a P1 histórica.
+- **Varreduras, cada uma com seu critério:** autoteste do sanitizador com os
+  valores fictícios (48 → 0); fontes de runtime pela sonda (15 arquivos, 0
+  acertos) e pelo executor (15 alvos, 0); evidências do executor (5 alvos, 0
+  acertos). Numa varredura local posterior de `public/`, `evidence/` e
+  `preflight/` com o critério de evidência, o único acerto foi a palavra
+  estrutural `publishable` em títulos de testes do TAP offline, que não
+  equivale a credencial vazada. Isso não autoriza afirmar zero ocorrências em
+  todos os arquivos sob qualquer critério.
+
+Histórico preservado: tentativas anteriores (real, real2, real3) e a primeira
+tentativa real4 (`nf-p2-kong-real4-20261104T181356Z-116aa53e`, BLOCKED por
+Engine indisponível, sem containers) continuam como evidência; a real3 parou
+em verify-config pela ausência de `Tmpfs` no schema, corrigida na rodada
+config-compat sem execução real.
+
+Alcance -- continua sem prova: P2 integrada; PostgREST, ACLs e papéis reais;
+equivalência cloud ou produção; mounts além do registrado (inspect e checks
+do harness); ressalva IPv4 histórica da P1; ausência universal de bugs;
+reenvio e idempotência do Asaas. Não libera publicação nem operação
+financeira.
+
+## 0091 -- isolamento do replay de reembolso (`nf-0091-refund-20261109`, 2026-11-09/10 UTC)
+
+Evidências em `D:/Projetos/_recovery/nf-0091-refund-20261109/` (`logs/`,
+`apply/`, `tests/`). Correção só local (registro original feito antes do commit); estado atual: commitada LOCALMENTE em `daa2bd550f30975d805f0aa469630f986883fba7`, sem push nem aplicação remota.
+
+- Ambiente: três containers novos com imagens já em cache (sem pull):
+  `-db` (`postgres:17.6.1.158`, network `none`) e os migradores reais
+  `-auth` (`gotrue:v2.195.0`) e `-storage` (`storage-api:v1.69.0`), que
+  compartilham só o namespace de rede do banco. Sem portas, mounts ou volumes;
+  credenciais novas e fictícias.
+- Chain: `revoke-api-privileges`, 82 migrations do checkout (sem
+  `0000b`/`0000c`), `setup/service_role_platform_grants.sql` (só ensaio),
+  0090 e, depois do RED, 0091 -- um arquivo por transação, todos rc 0.
+- Teste `database/marketplace_refund_replay_isolation.test.sql` (17
+  assertions, `authenticated` com claims; empresas diferentes, reserva
+  incompatível, replay legítimo, super_admin, staff e ausência de efeito em
+  pedidos/ledger/saldos). As claims passaram de `select set_config(...)` para
+  `set local request.jwt.claims` só para eliminar saída fora do TAP; nenhuma
+  assertion mudou e não é correção de produto.
+- RED decisivo `red-2` (implementação da 0055): 12/17, falhas esperadas só
+  em 3, 4, 5, 7 e 8 (`caught: no exception`). GREEN `green-1` (após 0091):
+  17/17. RED2 e GREEN usam o mesmo hash do teste atual (`47846ddf…`).
+  Regressões após 0091: `marketplace_payment_received_exceptions` 22/22,
+  `service_role_payments_privilege` 18/18. TAP estrito (`tapcheck.awk`), sem
+  stderr nem sessões residuais.
+- Encerramento: `pg_ctl stop -m fast` como `postgres`; log confirma shutdown
+  limpo; os três containers preservados com exit 0. O 137 registrado foi do
+  `docker exec` auxiliar (encerrado junto com o container), não do servidor.
+  Recursos antigos não foram tocados.
+
+Não prova: equivalência integral com produção (bootstrap e grants auxiliares
+são do ensaio; 0083–0088 ausentes), estado da função em produção, Vitest nem
+build. A diferença `BOOKING_NOT_FOUND` × `IDEMPOTENCY_KEY_CONFLICT` pode
+revelar a existência de uma chave, sem devolver dados do pedido; risco
+residual aceito pelo usuário nesta versão (ver `TASKS.md`).
 
 ## Laboratório preservado -- não tocar
 
@@ -212,7 +776,7 @@ echo "OK: ensaio $PID concluído; container parado, volume e diretório preserva
 - Corridas entre sessões (DONE x FAILED, mesmo transfer id em dois saques) não
   são exercitadas aqui; ver `offline/` abaixo.
 
-## Laboratório offline da 0089 (`offline/`)
+## Laboratório offline 0089/0090/0092 (`offline/`)
 
 Runners para um Postgres **já preparado e já em execução** (chain + bootstrap
 aplicados antes, fora do harness). O harness nunca cria, inicia, reseta, para
@@ -222,14 +786,39 @@ nem reaplica migrations/grants. Só fala com o alvo via `docker exec ... psql`.
   para na primeira falha. Ex.: os três de `database/` ligados à 0089 e
   `offline/sql/aux_0089_service_role.test.sql` (RPC chamada sob
   `service_role`, com controle negativo de INSERT direto no ledger).
-- `run-concurrency.sh --scenarios a1,a2,b1,b2` -- duas sessões `psql`
+- `run-concurrency.sh --scenarios a1,a2,b1,b2,c1,c2,c3,d1,d2` -- duas sessões `psql`
   independentes (vencedor/perdedor, READ COMMITTED, `set local role
-  service_role`, event_keys distintas) + observador owner. Exige ver o perdedor
-  bloqueado pelo vencedor **no recurso esperado** (a: xid do vencedor + tuple em
-  `marketplace_withdrawals`; b: advisory do transfer id) antes do commit, e o
-  erro exato do perdedor (`TERMINAL_OUTCOME_CONFLICT` / `PROVIDER_TRANSFER_ID_MISMATCH`).
+  service_role`) + observador owner. Exige ver a concorrente bloqueada pelo
+  vencedor **no recurso esperado** antes do commit: a: xid + tuple em
+  `marketplace_withdrawals`; b: advisory do transfer id; c: advisory de captura
+  `(20038, 90)`; d: espera no xid do vencedor e tuple em `companies`. A/B usam
+  `event_keys` distintas. O resultado/rollback/commit esperado é conferido por cenário.
   Fixtures fictícias novas por execução (token aleatório) são **commitadas** no
   laboratório e preservadas.
+- `--scenarios c1,c2` (0090, captura de conflitos): política singleton gravada
+  com capacidade 1 e `window_seconds` único por execução/cenário (janela nova).
+  O perdedor tem de esperar no advisory de duas chaves `(20038, 90)`
+  (`objsubid=2`), espaço distinto do lock por transfer id da 0089. `c1`: grupos
+  distintos, perdedor `CONFLICT_CAPTURE_CAPACITY_EXCEEDED` e rollback. `c2`:
+  mesmo grupo, perdedor retorna `repeated|2` e faz commit; a janela continua com
+  1 vaga usada. A política, as janelas e os registros ficam commitados no
+  laboratório como fixture local; o pgTAP da 0090
+  (`database/marketplace_transfer_conflict_capture.test.sql`) apaga esse estado
+  só dentro da própria transação, revertida no fim.
+- `--scenarios c3` (0090): uma sessão só. Saque fictício já `completed` por
+  `TRANSFER_DONE` (fixture commitada); `TRANSFER_FAILED` na 0089 tem de dar
+  `TERMINAL_OUTCOME_CONFLICT`; a captura na MESMA transação tem de ser recusada
+  com `25P02`; o rollback tem de ser confirmado e o observador confirma saque,
+  ledger e marcas inalterados e nada capturado; só então a captura roda numa
+  transação nova e faz commit. Prova separação no banco, não integração
+  HTTP/PostgREST nem reenvio do Asaas.
+- `--scenarios d1,d2` (0092 × 0030): usa IDs de cliente/assinatura Asaas
+  sintéticos, sem chamar Asaas. `d1`: o vínculo vence; a concessão espera e
+  retorna `company_asaas_linked`, sem alterar `paid_until` ou criar auditoria.
+  `d2`: o trial vence; o vínculo espera e só então grava os IDs; confirma o
+  vencimento de 168 horas e uma auditoria com motivo/duração. As fixtures são
+  commitadas e preservadas somente no laboratório local. A validação do runner
+  com fake não substitui executar estes cenários contra Postgres.
 
 Alvo (todas obrigatórias; faltou uma, o runner recusa antes de agir):
 `NF_LAB_CONTEXT`, `NF_LAB_ENDPOINT`, `NF_LAB_CONTAINER`, `NF_LAB_CONTAINER_ID`
@@ -291,8 +880,15 @@ aplicação nem os demais comandos da migration.
 
 Testes do harness (sem banco; cliente simulado):
 `HARNESS_TEST_WORK=<dir novo> offline/harness-tests/run-harness-tests.sh all`
-(grupos `tap`, `seq`, `conc`, `evid`, `close`, `catalog`). `evid` injeta falha
-de gravação plantando um diretório no caminho de destino dentro do run
+(grupos `tap`, `seq`, `conc`, `trial`, `evid`, `close`, `catalog`; `conc` inclui `c1`/`c2`
+e um caso em que o perdedor espera em outro advisory, que precisa reprovar; e
+`c3` com dois negativos: captura aceita na transação abortada e rollback não
+confirmado, ambos precisam reprovar. `trial` cobre d1/d2, bloqueio ausente,
+lock em relação incorreta e argumentos inválidos, sempre com cliente simulado.)
+`catalog_capture` continua comparando só as funções da 0089; `0030`, `0090`, `0092`
+e o pgTAP do trial entram em `sources.sha256`, que identifica os arquivos-fonte,
+mas não compara suas definições com o catálogo do banco. `evid` injeta falha de
+gravação plantando um diretório no caminho de destino dentro do run
 descartável do teste (não enche disco nem muda permissões). `catalog` roda o
 `catalog_capture` real contra a migration da worktree, só com o observador
 substituído. O grupo `legacy` reproduz os defeitos do runner histórico de
