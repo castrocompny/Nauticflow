@@ -91,177 +91,14 @@ function perEventKey(event: string, notificationId: string | undefined, provider
   return notificationId ? notificationId : `${event}:${providerObjectId}`;
 }
 
-// Contrato do retorno de process_marketplace_payment_received_event (0081):
-// evento, pagamento, desfecho e status precisam ser coerentes entre si -- um
-// `error === null` sozinho não prova que o efeito (ou a exceção) foi gravado.
-const RECEIVED_OUTCOME_STATUSES = new Map<string, readonly string[]>([
-  ["settled", ["paid"]],
-  ["settled_replay", ["paid", "refunded", "partially_refunded"]],
-  ["manual_review", ["paid", "pending"]],
-  ["exception_recorded", ["failed"]],
-  ["exception_existing", ["failed"]],
-]);
-
-function parseReceivedOutcome(data: unknown, internalPaymentId: string): string | null {
-  const row = data as { event_type?: unknown; payment_id?: unknown; outcome?: unknown; payment_status?: unknown } | null;
-  if (!row || row.event_type !== "PAYMENT_RECEIVED" || row.payment_id !== internalPaymentId) return null;
-  if (typeof row.outcome !== "string" || typeof row.payment_status !== "string") return null;
-  return RECEIVED_OUTCOME_STATUSES.get(row.outcome)?.includes(row.payment_status) ? row.outcome : null;
-}
-
 // Evento que pertence a um objeto LOCAL (saque/payment do marketplace) mas
-// chega sem campos necessários ou com referência divergente. Nunca responde
-// 200 silencioso: retorna 422 e emite log best-effort. Não há quarentena durável
-// aqui e não se presume que o provedor repita um 4xx; operação remota requer
-// desenho/validação próprios antes de qualquer rollout.
+// chega sem os campos necessários para processá-lo, ou com referência que não
+// confere (migration 0086, item H). Nunca 200 silencioso: 422 (não-2xx, o
+// Asaas registra a falha e reenvia) + log. Não grava marca nem efeito -- não
+// há como aplicá-lo com segurança; precisa de análise humana.
 function unprocessableMarketplaceEvent(event: string, kind: "transfer" | "payment", reason: string) {
   logSecurityEvent("asaas_webhook_unprocessable_marketplace_event", { event, kind, reason });
   return NextResponse.json({ error: "unprocessable_marketplace_event" }, { status: 422 });
-}
-
-// ---------------------------------------------------------------------------
-// Captura durável de conflitos TRANSFER_* (migration 0090, LOCAL, não publicada).
-// Camada ADICIONAL aos 422 de transferência: nunca muda o HTTP, a classificação
-// (inclusive o `includes` abaixo) nem o processamento financeiro. Só captura com
-// evidência estruturada: pré-checagem que recusou sem chamar a 0089, ou erro da
-// 0089 com code P0001 e mensagem EXATA. É uma segunda RPC (transação própria),
-// aguardada antes da resposta e nunca repetida. Recusa, erro, timeout, retorno
-// inválido ou resultado desconhecido mantêm o 422 e podem deixar o conflito SEM
-// registro durável -- o log (Sentry, best-effort) não substitui esse registro.
-//
-// Logs (`reason` = motivo da 0090; nunca payload, ids do provedor, mensagem
-// crua, details/hint):
-//   transfer_conflict_captured            {event, reason, outcome, conflictId, occurrenceCount}
-//   transfer_conflict_capture_rejected    {event, reason, errorCode: CONFLICT_CAPTURE_*}
-//   transfer_conflict_capture_unknown     {event, reason, cause: transport|timeout|exception}
-//   transfer_conflict_capture_failed      {event, reason, errorCode, status} -- erro fora do contrato
-//   transfer_conflict_capture_invalid_result {event, reason}
-//   transfer_conflict_unverified          {event, reason, errorCode} -- 422 só por `includes`
-//   transfer_conflict_identifier_type     {event, reason, field, type} -- sem captura
-// ---------------------------------------------------------------------------
-
-type TransferConflictReason =
-  | "terminal_outcome_conflict" | "event_key_conflict" | "transfer_identity_unproven" | "provider_transfer_id_mismatch"
-  | "missing_transfer_id" | "reference_mismatch" | "withdrawal_not_found";
-
-// Erros da 0089 que hoje dão 422, na MESMA ordem dos `includes` de antes:
-// [código, motivo do log HTTP atual, motivo da 0090].
-const TRANSFER_CONFLICT_CODES: readonly (readonly [string, string, TransferConflictReason])[] = [
-  ["PROVIDER_TRANSFER_ID_MISMATCH", "reference_mismatch", "provider_transfer_id_mismatch"],
-  ["TERMINAL_OUTCOME_CONFLICT", "terminal_outcome_conflict", "terminal_outcome_conflict"],
-  ["EVENT_KEY_CONFLICT", "event_key_conflict", "event_key_conflict"],
-  ["TRANSFER_IDENTITY_UNPROVEN", "transfer_identity_unproven", "transfer_identity_unproven"],
-  ["WITHDRAWAL_NOT_FOUND", "withdrawal_not_found", "withdrawal_not_found"],
-];
-
-// Código externo vira constante segura (SQLSTATE ou PGRST conhecido, senão
-// marcador): safeErrorCode/safeDbErrorCode em src/lib/safe-log-codes.ts.
-
-const INT_MAX = 2147483647;
-
-const CAPTURE_REJECTIONS = new Set([
-  "CONFLICT_CAPTURE_INVALID_INPUT", "CONFLICT_CAPTURE_POLICY_MISSING", "CONFLICT_CAPTURE_CAPACITY_EXCEEDED",
-]);
-
-// Espera máxima só da captura (nunca da RPC financeira): 3 s. A 0090 faz uma
-// leitura e um insert/update curtos; o limite impede que a captura segure a
-// resposta do webhook. Abort não prova que a transação foi desfeita no banco.
-const CAPTURE_TIMEOUT_MS = 3000;
-
-// Tipo de um identificador que a 0090 não representa (só text/null); null = representável.
-function wrongIdentifierType(value: unknown): string | null {
-  if (value === undefined || value === null || typeof value === "string") return null;
-  return Array.isArray(value) ? "array" : typeof value;
-}
-
-function referenceArgs(value: unknown): { p_reference_class: string; p_referenced_withdrawal_id: string | null } {
-  if (value === undefined || value === null) return { p_reference_class: "absent", p_referenced_withdrawal_id: null };
-  if (typeof value === "string" && UUID_RE.test(value)) return { p_reference_class: "uuid", p_referenced_withdrawal_id: value };
-  return { p_reference_class: "invalid", p_referenced_withdrawal_id: null };
-}
-
-// Mesma conversão usada para a 0089 (Math.round(fee*100)), mas negativo é
-// recusado ANTES do arredondamento (-0.001 nunca vira 0 válido).
-function feeArgs(value: unknown): { p_fee_class: string; p_fee_cents: number | null } {
-  if (value === undefined || value === null) return { p_fee_class: "absent", p_fee_cents: null };
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-    const cents = Math.round(value * 100);
-    if (Number.isInteger(cents) && cents <= INT_MAX) return { p_fee_class: "valid", p_fee_cents: cents };
-  }
-  return { p_fee_class: "invalid", p_fee_cents: null };
-}
-
-type CaptureContext = {
-  supabase: SupabaseClient;
-  event: string;
-  transfer: Record<string, unknown>;
-  rawNotificationId: unknown;
-};
-
-async function captureTransferConflict(ctx: CaptureContext, reason: TransferConflictReason, eventKey: string | null) {
-  const { supabase, event, transfer } = ctx;
-  // Número/objeto não vira null nem String(): seria perder ou reparar o dado.
-  for (const [field, value] of [["notification_id", ctx.rawNotificationId], ["transfer_id", transfer.id]] as const) {
-    const type = wrongIdentifierType(value);
-    if (type) {
-      logSecurityEvent("transfer_conflict_identifier_type", { event, reason, field, type });
-      return;
-    }
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), CAPTURE_TIMEOUT_MS);
-  try {
-    // `status` é da resposta (0 = sem resposta HTTP), não do `error`.
-    const { data, error, status } = await supabase
-      .rpc("record_marketplace_transfer_conflict", {
-        p_reason: reason,
-        p_event_type: event,
-        p_event_key: eventKey,
-        p_notification_id: (ctx.rawNotificationId as string | undefined) ?? null,
-        p_provider_transfer_id: (transfer.id as string | undefined) ?? null,
-        ...referenceArgs(transfer.externalReference),
-        ...feeArgs(transfer.fee),
-      })
-      .abortSignal(controller.signal)
-      .maybeSingle();
-    if (error) {
-      if (error.code === "P0001" && CAPTURE_REJECTIONS.has(error.message)) {
-        logSecurityEvent("transfer_conflict_capture_rejected", { event, reason, errorCode: error.message });
-      } else if (!status) {
-        logSecurityEvent("transfer_conflict_capture_unknown", { event, reason, cause: controller.signal.aborted ? "timeout" : "transport" });
-      } else {
-        logSecurityEvent("transfer_conflict_capture_failed", { event, reason, errorCode: safeErrorCode(error.code), status });
-      }
-      return;
-    }
-    const row = data as { outcome?: unknown; conflict_id?: unknown; occurrence_count?: unknown } | null;
-    const count = row?.occurrence_count;
-    const confirmed = !!row && typeof row === "object" && !Array.isArray(row)
-      && typeof row.conflict_id === "string" && UUID_RE.test(row.conflict_id)
-      && typeof count === "number" && Number.isInteger(count)
-      && ((row.outcome === "recorded" && count === 1) || (row.outcome === "repeated" && count >= 2 && count <= INT_MAX));
-    if (!confirmed) {
-      logSecurityEvent("transfer_conflict_capture_invalid_result", { event, reason });
-      return;
-    }
-    logSecurityEvent("transfer_conflict_captured", {
-      event, reason, outcome: row.outcome as string, conflictId: row.conflict_id as string, occurrenceCount: count,
-    });
-  } catch {
-    // rejeição inesperada só da captura: resultado desconhecido, HTTP inalterado.
-    logSecurityEvent("transfer_conflict_capture_unknown", { event, reason, cause: controller.signal.aborted ? "timeout" : "exception" });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// 422 de transferência com evidência estruturada: captura (best-effort) e
-// devolve exatamente a resposta de antes.
-async function respondTransferConflict(
-  ctx: CaptureContext, httpReason: string, reason: TransferConflictReason, eventKey: string | null
-) {
-  await captureTransferConflict(ctx, reason, eventKey);
-  return unprocessableMarketplaceEvent(ctx.event, "transfer", httpReason);
 }
 
 export async function POST(request: Request) {
@@ -334,7 +171,8 @@ export async function POST(request: Request) {
     // externalReference não aponta para um payment nosso -- mas a COBRANÇA
     // pode ser de um payment local (externalReference ausente/divergente).
     // Nesse caso o evento afeta um payment nosso e nunca é descartado com 200
-    // nem cai no fluxo SaaS. Cobrança desconhecida segue o caminho de antes.
+    // nem cai no fluxo SaaS (migration 0086, item H). Cobrança desconhecida
+    // segue o caminho de antes (SaaS ou evento irrelevante).
     const providerPaymentId = typeof payment.id === "string" && payment.id.length > 0 ? payment.id : undefined;
     if (providerPaymentId) {
       const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!);
@@ -344,7 +182,7 @@ export async function POST(request: Request) {
         .eq("provider_payment_id", providerPaymentId)
         .limit(1);
       if (chargeLookupError) {
-        logSecurityEvent("asaas_webhook_payment_lookup_failed", { event, paymentId: providerPaymentId, errorCode: safeDbErrorCode(chargeLookupError) });
+        logSecurityEvent("asaas_webhook_payment_lookup_failed", { event, paymentId: providerPaymentId, errorCode: chargeLookupError.message.slice(0, 64) });
         return NextResponse.json({ error: "payment_lookup_failed" }, { status: 500 });
       }
       if (Array.isArray(byCharge) && byCharge.length > 0) {
@@ -432,16 +270,15 @@ export async function POST(request: Request) {
 // IDEMPOTÊNCIA POR EVENTO, NÃO POR TRANSFERÊNCIA: uma transferência real
 // dispara VÁRIOS eventos distintos ao longo do ciclo de vida (CREATED,
 // PENDING, IN_BANK_PROCESSING, possivelmente BLOCKED, e por fim DONE/FAILED/
-// CANCELLED) -- deduplicar só por transfer.id (como o fluxo de pagamento
-// SaaS faz com payment.id, migration 0037) travaria eventos legítimos e
-// diferentes da MESMA transferência uns contra os outros pela pouca sorte de
-// compartilharem o event_type em replays intermediários. A chave de
-// idempotência aqui é o id do EVENTO em si (o envelope da notificação,
-// `body.id` -- distinto de `transfer.id`) quando presente; sem ele, cai pra
-// `${event}:${transfer.id}` (ver perEventKey) -- só o reenvio do MESMO
-// evento colide, nunca CREATED contra DONE da mesma transferência.
-// Com a 0089 (local, ainda não publicada) essa chave é só registro: quem decide
-// se o efeito já foi aplicado é o estado travado do saque.
+// CANCELLED). A chave é o id do EVENTO (`body.id`) quando presente; sem ele,
+// `${event}:${transfer.id}` (ver perEventKey) -- só o reenvio do MESMO evento
+// colide, nunca CREATED contra DONE da mesma transferência.
+//
+// ATOMICIDADE (migration 0085): marca de dedupe + efeito numa única RPC
+// transacional, process_marketplace_transfer_webhook_event. Qualquer erro
+// desfaz os dois e a rota responde 5xx -- o retry do Asaas reaplica. A marca
+// nunca é gravada aqui, e o efeito roda sempre (idempotente pelo estado do
+// saque), então uma marca legada sem efeito não bloqueia a recuperação.
 async function handleTransferEvent(
   supabase: SupabaseClient,
   event: string,
@@ -450,7 +287,6 @@ async function handleTransferEvent(
   // body.id exatamente como chegou -- só para a captura da 0090.
   rawNotificationId: unknown
 ) {
-  const capture: CaptureContext = { supabase, event, transfer, rawNotificationId };
   const providerTransferId = typeof transfer.id === "string" && transfer.id.length > 0 ? transfer.id : undefined;
   const rawReference = typeof transfer.externalReference === "string" && transfer.externalReference.length > 0
     ? transfer.externalReference
@@ -462,94 +298,135 @@ async function handleTransferEvent(
   if (!providerTransferId || !withdrawalId) {
     // Sem os dois campos não há como aplicar o evento. Só é descartável com
     // 200 se NÃO for de um saque nosso -- pelo externalReference (uuid) ou
-    // pelo id da transferência já gravado num saque.
+    // pelo id da transferência já gravado num saque (migration 0086, item H).
     const { data: local, error: lookupError } = withdrawalId
       ? await supabase.from("marketplace_withdrawals").select("id").eq("id", withdrawalId).limit(1)
       : providerTransferId
         ? await supabase.from("marketplace_withdrawals").select("id").eq("provider_transfer_id", providerTransferId).limit(1)
         : { data: [], error: null };
     if (lookupError) {
-      logSecurityEvent("asaas_webhook_transfer_lookup_failed", { event, errorCode: safeDbErrorCode(lookupError) });
+      logSecurityEvent("asaas_webhook_transfer_lookup_failed", { event, errorCode: lookupError.message.slice(0, 64) });
       return NextResponse.json({ error: "reference_lookup_failed" }, { status: 500 });
     }
     if (Array.isArray(local) && local.length > 0) {
-      const reason = withdrawalId ? "missing_transfer_id" : "reference_mismatch";
-      return respondTransferConflict(capture, reason, reason, null);
+      return unprocessableMarketplaceEvent(event, "transfer", withdrawalId ? "missing_transfer_id" : "reference_mismatch");
     }
     if (rawReference && !withdrawalId) logSecurityEvent("asaas_webhook_invalid_withdrawal_reference", { event });
     return NextResponse.json({ ok: true });
   }
 
-  // Pré-checagem de correlação cruzada (transfer id já ligado a outro saque).
-  // Antes da 0089 era a única defesa e não fechava a corrida entre requisições;
-  // com a 0089 (local, ainda não publicada) a RPC repete a checagem sob lock de
-  // linha + advisory lock por transfer id. Esta leitura só antecipa o 422.
-  const { data: byTransferId, error: transferLookupError } = await supabase
-    .from("marketplace_withdrawals")
-    .select("id")
-    .eq("provider_transfer_id", providerTransferId)
-    .limit(2);
-  if (transferLookupError) {
-    logSecurityEvent("asaas_webhook_transfer_lookup_failed", { event, errorCode: safeDbErrorCode(transferLookupError) });
-    return NextResponse.json({ error: "reference_lookup_failed" }, { status: 500 });
-  }
-  if (Array.isArray(byTransferId) && byTransferId.some((row) => row.id !== withdrawalId)) {
-    return respondTransferConflict(capture, "reference_mismatch", "reference_mismatch", null);
-  }
-
   const eventKey = perEventKey(event, notificationId, providerTransferId);
-  const providerFeeCents = typeof transfer.fee === "number" ? Math.round((transfer.fee as number) * 100) : null;
+  const isTerminal = event in TERMINAL_TRANSFER_EVENTS;
+  const providerFeeCents =
+    TERMINAL_TRANSFER_EVENTS[event] === "completed" && typeof transfer.fee === "number"
+      ? Math.round((transfer.fee as number) * 100)
+      : null;
 
-  // Migration 0089: o estado travado do saque decide se o efeito já foi aplicado;
-  // a marca em processed_webhook_events é só registro (marcas antigas eram
-  // gravadas aqui ANTES do efeito e não provam nada). Erro em qualquer etapa
-  // desfaz tudo, a rota responde 5xx/422 e o reenvio processa de novo.
-  const { data, error } = await supabase
-    .rpc("process_marketplace_transfer_webhook_event", {
-      p_event_key: eventKey,
-      p_event_type: event,
-      p_withdrawal_id: withdrawalId,
-      p_provider_transfer_id: providerTransferId,
-      p_provider_fee_cents: providerFeeCents,
-    })
-    .maybeSingle();
+  // Eventos intermediários (BLOCKED inclusive) só levam pending -> processing,
+  // nunca tocam o ledger; terminais chamam finalize_marketplace_withdrawal --
+  // códigos/mensagens de falha seguros agora ficam na RPC (mesmos textos).
+  const { data, error } = await supabase.rpc("process_marketplace_transfer_webhook_event", {
+    p_event_key: eventKey,
+    p_event_type: event,
+    p_withdrawal_id: withdrawalId,
+    p_provider_transfer_id: providerTransferId,
+    p_provider_fee_cents: providerFeeCents,
+  });
   if (error) {
-    // Classificação HTTP inalterada (por `includes`, na ordem de antes):
-    // PROVIDER_TRANSFER_ID_MISMATCH, desfecho terminal diferente do gravado,
-    // event_key de outro tipo/fluxo, saque terminal sem transfer id gravado e
-    // uuid sem saque local -- todos 422, nunca 200. A captura da 0090 só roda
-    // quando o erro é estruturado (P0001 + mensagem exata).
-    const conflict = TRANSFER_CONFLICT_CODES.find(([code]) => error.message.includes(code));
-    if (conflict) {
-      const [code, httpReason, reason] = conflict;
-      if (error.code === "P0001" && error.message === code) {
-        return respondTransferConflict(capture, httpReason, reason, eventKey);
-      }
-      logSecurityEvent("transfer_conflict_unverified", { event, reason, errorCode: safeErrorCode(error.code) });
-      return unprocessableMarketplaceEvent(event, "transfer", httpReason);
-    }
-    logSecurityEvent("marketplace_withdrawal_webhook_error", { event, withdrawalId, errorCode: safeDbErrorCode(error) });
-    return NextResponse.json({ error: "transfer_processing_failed" }, { status: 500 });
-  }
-  const row = data as { outcome?: unknown; withdrawal_status?: unknown } | null;
-  if (!row || !isCoherentTransferResult(event, row.outcome, row.withdrawal_status)) {
-    logSecurityEvent("marketplace_withdrawal_webhook_error", { event, withdrawalId, errorCode: "UNEXPECTED_RESULT" });
+    logSecurityEvent("asaas_webhook_transfer_failed", { event, errorCode: error.message.slice(0, 64) });
     return NextResponse.json({ error: "transfer_processing_failed" }, { status: 500 });
   }
 
-  if (row.outcome === "applied" && TERMINAL_TRANSFER_EVENTS[event]) revalidatePath("/financeiro");
-  return NextResponse.json({ ok: true, ...(row.outcome === "already_applied" ? { duplicate: true } : {}) });
+  const result = parseTransferResult(data, withdrawalId, event);
+  if (!result) {
+    logSecurityEvent("asaas_webhook_transfer_unconfirmed", { event });
+    return NextResponse.json({ error: "transfer_processing_unconfirmed" }, { status: 500 });
+  }
+  if (result.outcome === "withdrawal_not_found") {
+    logSecurityEvent("asaas_webhook_withdrawal_not_found", { event });
+  }
+
+  if (isTerminal) revalidatePath("/financeiro");
+  return NextResponse.json({ ok: true });
 }
 
-// Contrato do retorno de process_marketplace_transfer_webhook_event (0089):
-// desfecho definitivo só devolve o próprio status; intermediário devolve
-// `applied`+processing (saiu de pending) ou `already_applied` com qualquer
-// estado além de pending -- inclusive terminal (evento atrasado).
-function isCoherentTransferResult(event: string, outcome: unknown, status: unknown): boolean {
-  const terminal = TERMINAL_TRANSFER_EVENTS[event];
-  if (terminal) return (outcome === "applied" || outcome === "already_applied") && status === terminal;
-  if (outcome === "applied") return status === "processing";
-  return outcome === "already_applied" && ["processing", "completed", "failed", "cancelled"].includes(status as string);
+const FINAL_WITHDRAWAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
+
+// Resultados permitidos de process_marketplace_transfer_webhook_event
+// (0085/0086): exatamente uma linha do mesmo saque, marker_reused booleano e
+// status coerente com evento + desfecho (0086, item E):
+//   - qualquer evento: withdrawal_not_found com status nulo;
+//   - intermediário: in_progress com o saque já fora de pending (processing,
+//     ou final quando o evento chega tarde);
+//   - terminal: finalized com EXATAMENTE o status do evento (DONE ->
+//     completed, FAILED -> failed, CANCELLED -> cancelled), ou already_final
+//     com qualquer status final (o primeiro desfecho vence).
+function parseTransferResult(data: unknown, withdrawalId: string, event: string): { outcome: string } | null {
+  if (!Array.isArray(data) || data.length !== 1) return null;
+  const row = data[0] as Record<string, unknown> | null;
+  if (!row || typeof row !== "object") return null;
+  if (typeof row.withdrawal_id !== "string" || row.withdrawal_id.toLowerCase() !== withdrawalId.toLowerCase()) return null;
+  if (typeof row.marker_reused !== "boolean") return null;
+
+  const { outcome, withdrawal_status: status } = row;
+  if (outcome === "withdrawal_not_found") return status === null ? { outcome } : null;
+  if (typeof status !== "string") return null;
+
+  const target = TERMINAL_TRANSFER_EVENTS[event];
+  if (!target) {
+    return outcome === "in_progress" && (status === "processing" || FINAL_WITHDRAWAL_STATUSES.has(status)) ? { outcome } : null;
+  }
+  if (outcome === "finalized") return status === target ? { outcome } : null;
+  if (outcome === "already_final") return FINAL_WITHDRAWAL_STATUSES.has(status) ? { outcome } : null;
+  return null;
+}
+
+type SettlementResult = {
+  payment_id: string;
+  status: "paid" | "pending" | "failed";
+  is_replay: boolean;
+  requires_manual_review: boolean;
+  marker_reused: boolean;
+  payment_exception_id: string | null;
+};
+
+// Resultados de sucesso PERMITIDOS de settle_marketplace_payment_received_once
+// (0081/0082) -- exatamente uma linha, do mesmo pagamento, flags booleanas:
+//   - liquidação normal ou replay (0059): status 'paid', sem exceção;
+//   - valor divergente (0059): status 'pending' + requires_manual_review
+//     (manual_review já gravado em marketplace_refunds), sem exceção;
+//   - exceção durável (0082): status 'failed' + requires_manual_review +
+//     payment_exception_id uuid.
+// Qualquer outro formato devolve null -- a rota trata como não confirmado.
+// payment_exception_id ausente equivale a null (retorno da 0081 sem a 0082).
+function parseSettlementResult(data: unknown, internalPaymentId: string): SettlementResult | null {
+  if (!Array.isArray(data) || data.length !== 1) return null;
+  const row = data[0] as Record<string, unknown> | null;
+  if (!row || typeof row !== "object") return null;
+  // uuid comparado na forma canônica: externalReference aceito em maiúsculas
+  // (UUID_RE é case-insensitive) volta do PostgreSQL em minúsculas.
+  if (typeof row.payment_id !== "string" || row.payment_id.toLowerCase() !== internalPaymentId.toLowerCase()) return null;
+  if (typeof row.is_replay !== "boolean" || typeof row.requires_manual_review !== "boolean" || typeof row.marker_reused !== "boolean") {
+    return null;
+  }
+  const exceptionId = row.payment_exception_id ?? null;
+  if (exceptionId !== null && (typeof exceptionId !== "string" || !UUID_RE.test(exceptionId))) return null;
+
+  const status = row.status;
+  const valid =
+    exceptionId === null
+      ? status === "paid" || (status === "pending" && row.requires_manual_review)
+      : status === "failed" && row.requires_manual_review;
+  if (!valid) return null;
+
+  return {
+    payment_id: row.payment_id,
+    status: status as SettlementResult["status"],
+    is_replay: row.is_replay,
+    requires_manual_review: row.requires_manual_review,
+    marker_reused: row.marker_reused,
+    payment_exception_id: exceptionId,
+  };
 }
 
 // PIX do cliente (marketplace) -- ver docs/adr/0007-marketplace-pix-payment-
@@ -567,8 +444,8 @@ async function handleMarketplacePaymentEvent(
   // externalReference já confirmado como payment local pelo chamador.
   const internalPaymentId = payment.externalReference as string;
   const providerPaymentId = typeof payment.id === "string" && payment.id.length > 0 ? payment.id : undefined;
-  // sem a cobrança não há como conferir a identidade nem aplicar o evento --
-  // nunca 200 silencioso para um payment nosso.
+  // sem a cobrança não há como conferir a identidade (0086, item A) nem
+  // aplicar o evento -- nunca 200 silencioso para um payment nosso.
   if (!providerPaymentId) return unprocessableMarketplaceEvent(event, "payment", "missing_payment_id");
 
   const eventKey = perEventKey(event, notificationId, providerPaymentId);
@@ -593,124 +470,173 @@ async function handleMarketplacePaymentEvent(
       if (verification.retryable) return NextResponse.json({ error: "verification_unavailable" }, { status: 503 });
       return NextResponse.json({ ok: true });
     }
+    verifiedAmountCents = verification.valueCents;
 
-    // Sem marca de dedupe na rota (a marca antiga era gravada ANTES do efeito e
-    // um erro do settle respondia 200 -- Pix pago e nunca liquidado, sem retry).
-    // A RPC aplica o efeito ou grava a exceção durável de payment 'failed' e é
-    // idempotente por construção; só responde 200 se o retorno for coerente.
-    const { data, error } = await supabase
-      .rpc("process_marketplace_payment_received_event", {
-        p_internal_payment_id: internalPaymentId,
-        p_provider_payment_id: providerPaymentId,
-        p_confirmed_amount_cents: verification.valueCents,
-      })
-      .maybeSingle();
-    const outcome = error ? null : parseReceivedOutcome(data, internalPaymentId);
-    if (!outcome) {
+    // ÚNICO gatilho financeiro real -- marca de dedupe + settle_marketplace_
+    // payment_received (migration 0059) numa ÚNICA transação (migration 0081).
+    // A marca NUNCA é gravada fora dela: se a liquidação falhar, tudo é
+    // desfeito e a rota responde 5xx pro Asaas reenviar. Uma marca já
+    // existente (inclusive gravada pelo código antigo antes do efeito) NÃO
+    // pula a liquidação -- ela é idempotente e roda sempre. O amount é o valor
+    // confirmado pela API do Asaas, nunca o `payment.value` do corpo.
+    const { data: settleData, error: settleError } = await supabase.rpc("settle_marketplace_payment_received_once", {
+      p_event_key: eventKey,
+      p_event_type: event,
+      p_internal_payment_id: internalPaymentId,
+      p_provider_payment_id: providerPaymentId,
+      p_confirmed_amount_cents: verifiedAmountCents,
+    });
+    if (settleError) {
+      // nunca falha silenciosamente -- loga sem PII/payload bruto (só o
+      // código de erro, truncado por segurança).
       logSecurityEvent("marketplace_payment_settlement_error", {
         paymentId: internalPaymentId,
-        errorCode: error ? safeDbErrorCode(error) : "UNEXPECTED_RESULT",
+        errorCode: settleError.message.slice(0, 64),
       });
       return NextResponse.json({ error: "settlement_failed" }, { status: 500 });
     }
-    if (outcome.startsWith("exception_")) {
-      logSecurityEvent("marketplace_payment_received_on_failed_payment", { paymentId: internalPaymentId, outcome });
+
+    // sem erro não basta: só responde 200 com uma confirmação válida de que a
+    // transação persistiu (ver parseSettlementResult). Qualquer outra coisa
+    // (data vazia/nula, outro pagamento, estado desconhecido) é 5xx retryable.
+    const settled = parseSettlementResult(settleData, internalPaymentId);
+    if (!settled) {
+      logSecurityEvent("marketplace_payment_settlement_unconfirmed", { paymentId: internalPaymentId });
+      return NextResponse.json({ error: "settlement_unconfirmed" }, { status: 500 });
+    }
+
+    // payment local já 'failed' (hold expirado cancelado) e o Asaas confirmou
+    // RECEIVED: a RPC (migration 0082) registrou uma exceção de pagamento na
+    // fila administrativa, na mesma transação da marca -- nenhum efeito
+    // financeiro.
+    if (settled.payment_exception_id) {
+      logSecurityEvent("marketplace_payment_exception_recorded", {
+        paymentId: internalPaymentId,
+        exceptionId: settled.payment_exception_id,
+        isReplay: settled.is_replay === true,
+      });
+      return NextResponse.json({ ok: true, paymentException: true });
     }
 
     revalidatePath("/financeiro");
     revalidatePath("/reservas");
-    return NextResponse.json({ ok: true, outcome });
-  }
-
-  const { error: dedupeError } = await supabase
-    .from("processed_webhook_events")
-    .insert({ provider: "asaas", event_type: event, event_key: eventKey });
-  if (dedupeError) {
-    if (dedupeError.code === "23505") return NextResponse.json({ ok: true, duplicate: true });
-    // erro inesperado ao gravar a marca: nada foi processado -- responde 5xx
-    // pro Asaas reenviar, em vez de 200 que descartaria o evento em silêncio.
-    logSecurityEvent("asaas_webhook_dedupe_failed", { flow: "marketplace", event, errorCode: safeDbErrorCode(dedupeError) });
-    return NextResponse.json({ error: "dedupe_failed" }, { status: 500 });
-  }
-
-  if (event === "PAYMENT_CONFIRMED") {
-    // sinal OPERACIONAL só -- NUNCA settlement definitivo, NUNCA cria
-    // operator_blocked, NUNCA considerado liquidação final. Só garante que
-    // provider_payment_id está persistido (idempotente -- mark_marketplace_
-    // payment_provider_created aceita o mesmo valor de novo sem erro).
-    await supabase.rpc("mark_marketplace_payment_provider_created", {
-      p_payment_id: internalPaymentId,
-      p_provider_payment_id: providerPaymentId,
-    });
     return NextResponse.json({ ok: true });
   }
 
-  if (event === "PAYMENT_DELETED") {
-    // cobrança removida no provider -- via o nosso próprio DELETE
-    // (cancelMarketplacePendingPayment, cleanup de hold expirado) ou por
-    // qualquer outro meio (ex: painel do Asaas). Reconcilia o estado
-    // interno com a MESMA RPC do cleanup lazy -- race-safe por construção
-    // (nunca sobrescreve um 'paid' se PAYMENT_RECEIVED chegou primeiro).
-    // NUNCA cria refund/ledger -- uma cobrança que nunca foi paga não tem
-    // nada pra estornar.
-    const { error } = await supabase.rpc("cancel_marketplace_pending_payment", { p_payment_id: internalPaymentId });
-    if (error && !error.message.includes("HOLD_STILL_VALID")) {
-      logSecurityEvent("payment_cleanup_failed", { paymentId: internalPaymentId });
-    }
-    revalidatePath("/reservas");
-    return NextResponse.json({ ok: true });
-  }
-
+  // PAYMENT_CONFIRMED / PAYMENT_DELETED / refunds -- marca de dedupe + efeito
+  // numa única RPC transacional (migration 0085, process_marketplace_payment_
+  // webhook_event). Qualquer erro desfaz os dois e a rota responde 5xx; a
+  // marca nunca é gravada aqui, e o efeito roda sempre (idempotente), então
+  // uma marca legada sem efeito não bloqueia.
+  //   - PAYMENT_CONFIRMED: sinal OPERACIONAL só -- persiste provider_payment_
+  //     id, NUNCA liquida, NUNCA cria operator_blocked.
+  //   - PAYMENT_DELETED: reconcilia com cancel_marketplace_pending_payment
+  //     (race-safe, nunca sobrescreve 'paid'); hold ainda válido é resultado
+  //     reconhecido (o cleanup lazy cancela depois). NUNCA cria refund/ledger.
+  //   - refunds: reconcile_marketplace_refund_webhook_event (0060) -- nunca
+  //     por texto/reason, sempre payment_id + provider_refund_id (quando
+  //     disponível); sem correlação confiável cai pra manual_review. O
+  //     fechamento roda com ator de sistema, sem auth.uid() (0085).
+  let providerRefundId: string | null = null;
+  let reportedAmountCents: number | null = null;
   if (REFUND_EVENTS.has(event)) {
-    // PAYMENT_REFUND_IN_PROGRESS / PAYMENT_REFUNDED / PAYMENT_PARTIALLY_
-    // REFUNDED / PAYMENT_REFUND_DENIED -- correlação segura via
-    // reconcile_marketplace_refund_webhook_event (migration 0060): nunca
-    // por texto/reason, sempre payment_id + provider_refund_id (quando
-    // disponível). Sem correlação confiável -- cai pra manual_review,
-    // nunca inventa lançamento, nunca mexe em saldo.
-    //
     // PENDÊNCIA: o campo exato onde o Asaas reporta o id do refund em si
     // (distinto de payment.id) e o valor estornado nestes eventos
     // específicos não foram confirmados contra a documentação oficial ao
-    // vivo nesta sessão -- mesma categoria de pendência já registrada pro
-    // payload de transfer/PHONE. `payment.refunds` (array, item mais
-    // recente) e `payment.value` são o melhor palpite informado disponível
-    // agora; precisam de validação real antes de qualquer uso em produção.
+    // vivo. `payment.refunds` (array, item mais recente) e `payment.value`
+    // são o melhor palpite informado disponível; precisam de validação real
+    // antes de qualquer uso em produção.
     const refunds = Array.isArray((payment as Record<string, unknown>).refunds)
       ? ((payment as Record<string, unknown>).refunds as Record<string, unknown>[])
       : [];
     const lastRefund = refunds.length > 0 ? refunds[refunds.length - 1] : undefined;
-    const providerRefundId = typeof lastRefund?.id === "string" ? lastRefund.id : null;
+    providerRefundId = typeof lastRefund?.id === "string" ? lastRefund.id : null;
     const reportedValue = typeof lastRefund?.value === "number" ? lastRefund.value : (typeof payment.value === "number" ? payment.value : null);
-    // valor do corpo (não verificado): inválido vira null ("não informado"), o
-    // mesmo caminho de quando o corpo não traz valor -- nunca arredondado.
-    const reportedAmountCents = providerReaisToCents(reportedValue);
-
-    const { data, error } = await supabase
-      .rpc("reconcile_marketplace_refund_webhook_event", {
-        p_payment_id: internalPaymentId,
-        p_provider_refund_id: providerRefundId,
-        p_event_type: event,
-        p_reported_amount_cents: reportedAmountCents,
-      })
-      .maybeSingle();
-
-    if (error) {
-      logSecurityEvent("refund_reconciliation_required", { paymentId: internalPaymentId, eventType: event, errorCode: safeDbErrorCode(error) });
-    } else {
-      const row = data as { action: string } | null;
-      if (row?.action === "manual_review_created" || row?.action === "manual_review_existing") {
-        // não é uma falha do webhook em si -- é um estado real que precisa
-        // de atenção humana (refund sem correlação confiável, ou valor
-        // divergente do esperado). Logado como sinalização administrativa,
-        // não como erro.
-        logSecurityEvent("refund_reconciliation_required", { paymentId: internalPaymentId, eventType: event });
-      }
-    }
-
-    revalidatePath("/financeiro");
-    return NextResponse.json({ ok: true });
+    reportedAmountCents = reportedValue !== null ? Math.round(reportedValue * 100) : null;
   }
 
+  const { data, error } = await supabase.rpc("process_marketplace_payment_webhook_event", {
+    p_event_key: eventKey,
+    p_event_type: event,
+    p_payment_id: internalPaymentId,
+    p_provider_payment_id: providerPaymentId,
+    p_provider_refund_id: providerRefundId,
+    p_reported_amount_cents: reportedAmountCents,
+  });
+  if (error) {
+    logSecurityEvent("asaas_webhook_payment_event_failed", { event, paymentId: internalPaymentId, errorCode: error.message.slice(0, 64) });
+    return NextResponse.json({ error: "payment_event_failed" }, { status: 500 });
+  }
+
+  const result = parsePaymentEventResult(data, internalPaymentId, event);
+  if (!result) {
+    logSecurityEvent("asaas_webhook_payment_event_unconfirmed", { event, paymentId: internalPaymentId });
+    return NextResponse.json({ error: "payment_event_unconfirmed" }, { status: 500 });
+  }
+
+  if (event === "PAYMENT_DELETED") revalidatePath("/reservas");
+  if (REFUND_EVENTS.has(event)) {
+    if (result.outcome === "manual_review_created" || result.outcome === "manual_review_existing") {
+      // não é falha do webhook -- é um estado real que precisa de atenção
+      // humana (refund sem correlação confiável, ou valor divergente).
+      logSecurityEvent("refund_reconciliation_required", { paymentId: internalPaymentId, eventType: event });
+    }
+    revalidatePath("/financeiro");
+  }
   return NextResponse.json({ ok: true });
+}
+
+// Status possíveis de payments (0036) e de marketplace_refunds (0055).
+const PAYMENT_STATUSES = new Set(["pending", "paid", "failed", "refunded", "partially_refunded"]);
+// Refund já fora de aberto (no_op nunca é de um pedido ainda pending/processing).
+const SETTLED_REFUND_STATUSES = new Set(["completed", "failed", "manual_review"]);
+const MANUAL_REVIEW = new Set(["manual_review"]);
+
+// payment_status permitido por (evento, desfecho) -- PAYMENT_CONFIRMED/DELETED.
+const PAYMENT_EVENT_RESULTS: Record<string, Record<string, (status: string) => boolean>> = {
+  PAYMENT_CONFIRMED: { provider_marked: (s) => PAYMENT_STATUSES.has(s) },
+  PAYMENT_DELETED: {
+    cancelled: (s) => s === "failed",
+    not_pending: (s) => s !== "pending" && PAYMENT_STATUSES.has(s),
+    hold_still_valid: (s) => s === "pending",
+  },
+};
+
+// refund_status permitido por (evento, desfecho) -- 0086: o resultado traz o
+// status REAL do pedido, e cada desfecho só existe com o status coerente.
+const REVIEW_OUTCOMES = { manual_review_created: MANUAL_REVIEW, manual_review_existing: MANUAL_REVIEW, no_op: SETTLED_REFUND_STATUSES };
+const REFUND_EVENT_RESULTS: Record<string, Record<string, Set<string>>> = {
+  PAYMENT_REFUND_IN_PROGRESS: { processing: new Set(["processing"]), ...REVIEW_OUTCOMES },
+  PAYMENT_REFUND_DENIED: { failed: new Set(["failed"]), ...REVIEW_OUTCOMES },
+  PAYMENT_REFUNDED: { completed: new Set(["completed"]), ...REVIEW_OUTCOMES },
+  PAYMENT_PARTIALLY_REFUNDED: { completed: new Set(["completed"]), ...REVIEW_OUTCOMES },
+};
+
+// Resultados permitidos de process_marketplace_payment_webhook_event
+// (0085/0086): exatamente uma linha do mesmo payment, marker_reused booleano,
+// payment_status conhecido e coerente com (evento, desfecho); refunds sempre
+// com refund_id uuid e refund_status coerente com (evento, desfecho); os
+// demais eventos sem refund. Qualquer outra combinação -> null (5xx).
+function parsePaymentEventResult(data: unknown, internalPaymentId: string, event: string): { outcome: string } | null {
+  if (!Array.isArray(data) || data.length !== 1) return null;
+  const row = data[0] as Record<string, unknown> | null;
+  if (!row || typeof row !== "object") return null;
+  if (typeof row.payment_id !== "string" || row.payment_id.toLowerCase() !== internalPaymentId.toLowerCase()) return null;
+  if (typeof row.marker_reused !== "boolean") return null;
+  const { outcome, payment_status: paymentStatus, refund_id: refundId, refund_status: refundStatus } = row;
+  if (typeof outcome !== "string" || typeof paymentStatus !== "string" || !PAYMENT_STATUSES.has(paymentStatus)) return null;
+
+  const refundRules = REFUND_EVENT_RESULTS[event];
+  if (refundRules) {
+    const allowed = Object.hasOwn(refundRules, outcome) ? refundRules[outcome] : undefined;
+    if (!allowed || typeof refundStatus !== "string" || !allowed.has(refundStatus)) return null;
+    if (typeof refundId !== "string" || !UUID_RE.test(refundId)) return null;
+    return { outcome };
+  }
+
+  const paymentRules = PAYMENT_EVENT_RESULTS[event];
+  const check = paymentRules && Object.hasOwn(paymentRules, outcome) ? paymentRules[outcome] : undefined;
+  if (!check || !check(paymentStatus)) return null;
+  if (refundId !== null || refundStatus !== null) return null;
+  return { outcome };
 }
