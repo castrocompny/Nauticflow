@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireSuperAdminAction as requireSuperAdmin } from "@/lib/admin-auth";
+import { isStagingTrialGrantEnabled, STAGING_TRIAL_DAYS } from "@/lib/staging-trial";
 
 // registra a acao no log de auditoria -- nunca desfaz a acao principal se o log falhar,
 // so essa entrada especifica que fica sem rastro

@@ -42,21 +42,18 @@ tentativa futura já com CPF certo. Erro `CUSTOMER_DOCUMENT_REQUIRED` (422)
 -- o ToursFlow precisa coletar o documento do cliente antes de chamar este
 endpoint. Nenhum CPF é inventado, nem o do operador nem o da empresa.
 
-## Deduplicação de customer e de cobrança -- reconciliação por externalReference
+## POST para customer/cobrança -- idempotência não provada por busca vazia
 
-Timeout depois de `POST /customers` ou `POST /payments` (conexão caiu
-antes da resposta chegar) **nunca** deve gerar um segundo `POST`. As duas
-funções (`findOrCreateMarketplaceAsaasCustomer`,
-`createOrReconcileMarketplacePixCharge`) seguem a mesma estratégia: (1)
-reutiliza se já persistido localmente; (2) senão, consulta o Asaas por
-`externalReference` (`GET /customers?externalReference=X` /
-`GET /payments?externalReference=X`) -- cobre o caso de uma tentativa
-anterior ter criado o recurso no Asaas mas caído antes de persistirmos o
-id; (3) só então cria. Se a consulta encontrar **mais de um** resultado
-(situação ambígua -- não deveria acontecer se este fluxo sempre for usado,
-mas nunca se adivinha qual é "o certo"), falha fechado
-(`AMBIGUOUS_CUSTOMER_MATCH`/`AMBIGUOUS_PAYMENT_MATCH`), precisa de revisão
-manual.
+Timeout após `POST /customers` ou `POST /payments` pode deixar o resultado
+incerto. Consultar por `externalReference` pode localizar um recurso, mas
+uma busca vazia **não prova** que o POST não foi aceito e não demonstra
+unicidade/idempotência do provider. Para cobrança PIX, a migration `0082`
+reserva duravelmente o pagamento antes do POST; enquanto não houver
+`provider_payment_id`, retries ficam bloqueados para reconciliação humana e
+não enviam outro POST. A criação de customer (`POST /customers`) ainda não
+tem proteção equivalente e permanece uma pendência explícita. Se a busca
+retornar mais de um resultado, o fluxo falha fechado; nunca escolhe um
+recurso por heurística.
 
 ## `POST /v3/payments` -- contrato oficial
 
@@ -102,10 +99,14 @@ partir de um novo ponto de entrada (`settle_marketplace_payment_received`).
 mudança de comportamento aqui, só a validação de CPF/CNPJ adicionada antes
 do insert (seção acima).
 
-## Idempotência do provider -- reconciliação, nunca criação duplicada
+## Idempotência do provider -- resultados incertos
 
-Coberto na seção "Deduplicação" acima -- o mesmo padrão vale tanto pro
-customer quanto pra cobrança em si.
+A consulta por `externalReference` ajuda a localizar recursos, mas não prova
+que uma busca vazia significa ausência nem garante deduplicação. Para
+`POST /payments`, o claim durável da migration `0082` impede novo POST até a
+reconciliação manual quando não há id local persistido. Para
+`POST /customers`, essa proteção ainda não existe; retries após resultado
+incerto continuam pendentes de uma solução segura.
 
 ## `provider_payment_id` -- nunca aceito do browser/ToursFlow
 

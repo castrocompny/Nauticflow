@@ -4,6 +4,8 @@ import { timingSafeEqual } from "crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { logSecurityEvent } from "@/lib/security-log";
 import { verifyAsaasPaymentSettled } from "@/lib/asaas";
+import { safeErrorCode, safeDbErrorCode } from "@/lib/safe-log-codes";
+import { providerReaisToCents } from "@/lib/provider-amount";
 
 // Recebe as notificacoes de pagamento do Asaas (evento PAYMENT_CONFIRMED/PAYMENT_RECEIVED)
 // e renova a assinatura da empresa correspondente automaticamente. TAMBÉM recebe (a
@@ -117,7 +119,7 @@ export async function POST(request: Request) {
 
   if (event && transfer && (IN_PROGRESS_TRANSFER_EVENTS.has(event) || event in TERMINAL_TRANSFER_EVENTS)) {
     const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!);
-    return handleTransferEvent(supabase, event, transfer, notificationId);
+    return handleTransferEvent(supabase, event, transfer, notificationId, body?.id);
   }
 
   if (event && payment && MARKETPLACE_PAYMENT_EVENTS.has(event)) {
@@ -138,10 +140,30 @@ export async function POST(request: Request) {
         // sem saber se é marketplace, não pode cair no fluxo SaaS (o pagamento
         // seria tratado como company_id errado e descartado com 200) -- 5xx
         // pro Asaas reenviar; nada foi gravado ainda.
-        logSecurityEvent("asaas_webhook_payment_lookup_failed", { event, paymentId: payment.id, errorCode: lookupError.message.slice(0, 64) });
+        logSecurityEvent("asaas_webhook_payment_lookup_failed", { event, paymentId: payment.id, errorCode: safeDbErrorCode(lookupError) });
         return NextResponse.json({ error: "payment_lookup_failed" }, { status: 500 });
       }
       if (marketplacePayment) {
+        // Se a referência e o ID do provider apontarem para pagamentos locais
+        // diferentes, não liquidar nenhum deles. Isso também detecta vínculo
+        // duplicado/corrompido sem depender do status atual do payment.
+        const providerPaymentId = typeof payment.id === "string" && payment.id.length > 0 ? payment.id : undefined;
+        if (providerPaymentId) {
+          const { data: byCharge, error: chargeLookupError } = await supabase
+            .from("payments")
+            .select("id")
+            .eq("provider_payment_id", providerPaymentId)
+            .limit(2);
+          if (chargeLookupError) {
+            logSecurityEvent("asaas_webhook_payment_lookup_failed", {
+              event, paymentId: providerPaymentId, errorCode: safeDbErrorCode(chargeLookupError),
+            });
+            return NextResponse.json({ error: "payment_lookup_failed" }, { status: 500 });
+          }
+          if (Array.isArray(byCharge) && byCharge.some((row) => row.id !== internalPaymentId)) {
+            return unprocessableMarketplaceEvent(event, "payment", "reference_mismatch");
+          }
+        }
         return handleMarketplacePaymentEvent(supabase, event, payment, notificationId);
       }
     }
@@ -215,7 +237,7 @@ export async function POST(request: Request) {
     p_event_type: event,
   });
   if (renewalError) {
-    logSecurityEvent("asaas_webhook_renewal_failed", { flow: "saas", event, paymentId, errorCode: renewalError.message.slice(0, 64) });
+    logSecurityEvent("asaas_webhook_renewal_failed", { flow: "saas", event, paymentId, errorCode: safeDbErrorCode(renewalError) });
     return NextResponse.json({ error: "renewal_failed" }, { status: 500 });
   }
   if (renewal === "duplicate") return NextResponse.json({ ok: true, duplicate: true });
@@ -261,7 +283,9 @@ async function handleTransferEvent(
   supabase: SupabaseClient,
   event: string,
   transfer: Record<string, unknown>,
-  notificationId: string | undefined
+  notificationId: string | undefined,
+  // body.id exatamente como chegou -- só para a captura da 0090.
+  rawNotificationId: unknown
 ) {
   const providerTransferId = typeof transfer.id === "string" && transfer.id.length > 0 ? transfer.id : undefined;
   const rawReference = typeof transfer.externalReference === "string" && transfer.externalReference.length > 0
@@ -427,10 +451,9 @@ async function handleMarketplacePaymentEvent(
   const eventKey = perEventKey(event, notificationId, providerPaymentId);
 
   // PAYMENT_RECEIVED é o único evento que move dinheiro (liquida e credita o
-  // ledger) -- confirmado no Asaas ANTES da marca de dedupe, mesmo motivo do
+  // ledger) -- confirmado no Asaas ANTES de qualquer efeito, mesmo motivo do
   // fluxo SaaS. O valor liquidado passa a ser o que a API do Asaas devolve,
   // nunca o `payment.value` do corpo do webhook.
-  let verifiedAmountCents: number | null = null;
   if (event === "PAYMENT_RECEIVED") {
     const verification = await verifyAsaasPaymentSettled({
       providerPaymentId,

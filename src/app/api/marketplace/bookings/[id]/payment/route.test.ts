@@ -11,6 +11,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 const rpcMock = vi.fn().mockResolvedValue({ data: true, error: null });
 const fromMock = vi.fn();
 
+const fromMock = vi.fn();
+
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: () => ({ rpc: rpcMock, from: fromMock }),
 }));

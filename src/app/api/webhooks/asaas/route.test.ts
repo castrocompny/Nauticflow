@@ -66,7 +66,19 @@ const ORIGINAL_TOKEN = process.env.ASAAS_WEBHOOK_TOKEN;
 
 beforeEach(() => {
   process.env.ASAAS_WEBHOOK_TOKEN = "correct-webhook-token";
+  mocks.lookup.mockReset();
+  mocks.lookup.mockImplementation(defaultLookup);
+  mocks.rpc.mockReset();
+  mocks.capture.mockReset();
+  mocks.capture.mockImplementation(() => capturedRow());
+  mocks.signals.length = 0;
+  mocks.log.mockClear();
 });
+
+const CONFLICT_ID = "99999999-9999-4999-8999-999999999999";
+function capturedRow(outcome = "recorded", occurrence_count = 1) {
+  return { data: { outcome, conflict_id: CONFLICT_ID, occurrence_count }, error: null, status: 200 };
+}
 
 afterEach(() => {
   if (ORIGINAL_TOKEN === undefined) delete process.env.ASAAS_WEBHOOK_TOKEN;

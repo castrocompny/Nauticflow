@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createHash } from "crypto";
 import { logSecurityEvent } from "@/lib/security-log";
+import { safeDbErrorCode, safeProviderErrorCode } from "@/lib/safe-log-codes";
 import { findOrCreateMarketplaceAsaasCustomer, createOrReconcileMarketplacePixCharge, getMarketplacePixQrCode } from "@/lib/asaas";
 import { attemptMarketplacePaymentCleanup } from "@/lib/marketplace-payment-cleanup";
 import {
@@ -208,7 +209,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     phone: client.phone,
   });
   if (!customerResult.ok) {
-    console.error("findOrCreateMarketplaceAsaasCustomer:", customerResult.error);
+    console.error("findOrCreateMarketplaceAsaasCustomer:", safeProviderErrorCode(customerResult));
     return fail("PAYMENT_PROVIDER_ERROR", "Não foi possível preparar o pagamento no provedor. Tente novamente.");
   }
 
@@ -218,14 +219,23 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     await admin.from("clients").update({ asaas_customer_id: customerResult.data.customerId }).eq("id", client.id);
   }
 
-  const chargeResult = await createOrReconcileMarketplacePixCharge({
-    internalPaymentId: result.payment_id,
-    customerId: customerResult.data.customerId,
-    amountCents: result.amount_cents,
-  });
-  if (!chargeResult.ok) {
-    console.error("createOrReconcileMarketplacePixCharge:", chargeResult.error);
-    return fail("PAYMENT_PROVIDER_ERROR", "Não foi possível criar a cobrança Pix. Tente novamente.");
+  // RESERVA DURÁVEL ANTES DO POST (migration 0082). Só quem recebe `claimed`
+  // pode chamar o provider; `linked` reutiliza o id já persistido (sem POST);
+  // `blocked` = já reservado e sem id (envio de resultado incerto) -> NUNCA um
+  // novo POST, só reconciliação manual. Nenhuma garantia de unicidade/
+  // idempotência de `/payments` por externalReference foi verificada, então
+  // nenhum retry automático pode depender dela.
+  const claimResult = await admin.rpc("claim_marketplace_pix_charge_creation", { p_payment_id: result.payment_id });
+  const claim = (Array.isArray(claimResult.data) ? claimResult.data[0] : claimResult.data) as
+    | { outcome: string; provider_payment_id: string | null }
+    | null
+    | undefined;
+  if (claimResult.error || !claim) {
+    logSecurityEvent("marketplace_payment_charge_claim_failed", {
+      paymentId: result.payment_id,
+      errorCode: claimResult.error ? safeDbErrorCode(claimResult.error) : undefined,
+    });
+    return fail("INTERNAL_ERROR", "Não foi possível preparar a cobrança Pix. Tente novamente.");
   }
 
   // Sem o vínculo local a cobrança não é rastreável (webhooks de DELETED/
@@ -245,9 +255,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     return fail("INTERNAL_ERROR", "Não foi possível registrar a cobrança Pix. Tente novamente.");
   }
 
-  const qrResult = await getMarketplacePixQrCode(chargeResult.data.providerPaymentId);
+  const qrResult = await getMarketplacePixQrCode(providerPaymentId);
   if (!qrResult.ok) {
-    console.error("getMarketplacePixQrCode:", qrResult.error);
+    console.error("getMarketplacePixQrCode:", safeProviderErrorCode(qrResult));
     return fail("PAYMENT_PROVIDER_ERROR", "Não foi possível obter o QR Code Pix. Tente novamente.");
   }
 
