@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useActionState } from "react";
+import { useId, useState, useActionState } from "react";
 import { useFormStatus } from "react-dom";
 import { setPayoutAccount } from "./payout-actions";
 import { PIX_KEY_TYPES, type PixKeyType } from "@/lib/payout-accounts";
@@ -29,6 +29,8 @@ export function PayoutAccountForm({ hasExisting }: { hasExisting: boolean }) {
   const [open, setOpen] = useState(!hasExisting);
   const [type, setType] = useState<PixKeyType>("cpf");
   const [state, action] = useActionState(setPayoutAccount, { error: "" });
+  const typeId = useId();
+  const valueId = useId();
 
   if (!open) {
     return (
@@ -44,8 +46,9 @@ export function PayoutAccountForm({ hasExisting }: { hasExisting: boolean }) {
   return (
     <form action={action} className="space-y-3">
       <div>
-        <label className="mb-1 block text-xs font-medium text-muted">Tipo de chave</label>
+        <label htmlFor={typeId} className="mb-1 block text-xs font-medium text-muted">Tipo de chave</label>
         <select
+          id={typeId}
           name="pix_key_type"
           value={type}
           onChange={(e) => setType(e.target.value as PixKeyType)}
@@ -59,8 +62,9 @@ export function PayoutAccountForm({ hasExisting }: { hasExisting: boolean }) {
         </select>
       </div>
       <div>
-        <label className="mb-1 block text-xs font-medium text-muted">Chave Pix</label>
+        <label htmlFor={valueId} className="mb-1 block text-xs font-medium text-muted">Chave Pix</label>
         <input
+          id={valueId}
           name="pix_key_value"
           type="text"
           required
