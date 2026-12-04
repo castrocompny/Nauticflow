@@ -12,7 +12,7 @@ const calls: Call[] = [];
 let listHandler: Handler;
 let releaseHandler: Handler;
 
-function fakeAdmin() {
+function fakeAdmin(_url?: string) {
   return {
     rpc(fn: string, args: Record<string, unknown>) {
       const call: Call = { fn, args, signal: null };
@@ -29,10 +29,25 @@ function fakeAdmin() {
 }
 
 const createAdminClient = vi.fn(fakeAdmin);
-vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: () => createAdminClient() }));
+vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: (url?: string) => createAdminClient(url) }));
 
 const SECRET = "cron-secret-for-tests-0123456789";
-const ORIGINAL = { secret: process.env.CRON_SECRET, flag: process.env.MARKETPLACE_RELEASE_ENABLED };
+// Supabase Staging confirmado (o mesmo ref de src/lib/staging-trial.ts).
+const STAGING_REF = "ddlgkrpjzmtgmoucangh";
+const STAGING_URL = `https://${STAGING_REF}.supabase.co`;
+const PRODUCTION_URL = "https://gggpihphjjxndpfntnvm.supabase.co";
+// chave fictícia: só serve para provar que nada a expõe
+const KEY_SENTINEL = "service-role-sentinel-NFKEY-0123456789";
+const ORIGINAL = {
+  secret: process.env.CRON_SECRET,
+  flag: process.env.MARKETPLACE_RELEASE_ENABLED,
+  url: process.env.NEXT_PUBLIC_SUPABASE_URL,
+  key: process.env.SUPABASE_SERVICE_ROLE_KEY,
+};
+const restoreEnv = (name: string, value: string | undefined) => {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+};
 const realFetch = globalThis.fetch;
 let fetchSpy: ReturnType<typeof vi.fn>;
 let warn: ReturnType<typeof vi.spyOn>;
@@ -44,6 +59,8 @@ beforeEach(() => {
   createAdminClient.mockImplementation(fakeAdmin);
   process.env.CRON_SECRET = SECRET;
   process.env.MARKETPLACE_RELEASE_ENABLED = "true";
+  process.env.NEXT_PUBLIC_SUPABASE_URL = STAGING_URL;
+  process.env.SUPABASE_SERVICE_ROLE_KEY = KEY_SENTINEL;
   listHandler = () => ({ data: [], error: null });
   releaseHandler = (args) => ok(args.p_reservation_id as string, 13000);
   fetchSpy = vi.fn();
@@ -53,10 +70,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (ORIGINAL.secret === undefined) delete process.env.CRON_SECRET;
-  else process.env.CRON_SECRET = ORIGINAL.secret;
-  if (ORIGINAL.flag === undefined) delete process.env.MARKETPLACE_RELEASE_ENABLED;
-  else process.env.MARKETPLACE_RELEASE_ENABLED = ORIGINAL.flag;
+  restoreEnv("CRON_SECRET", ORIGINAL.secret);
+  restoreEnv("MARKETPLACE_RELEASE_ENABLED", ORIGINAL.flag);
+  restoreEnv("NEXT_PUBLIC_SUPABASE_URL", ORIGINAL.url);
+  restoreEnv("SUPABASE_SERVICE_ROLE_KEY", ORIGINAL.key);
   globalThis.fetch = realFetch;
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -120,6 +137,111 @@ describe("HEAD", () => {
     expect(res.headers.get("allow")).toBe("GET");
     expect(createAdminClient).not.toHaveBeenCalled();
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("trava de homologação (Supabase Staging)", () => {
+  it.each([["sem barra final", STAGING_URL], ["com barra final", `${STAGING_URL}/`]])(
+    "flag ligada + URL exata do Staging %s -> cria o cliente com essa mesma URL",
+    async (_l, url) => {
+      process.env.NEXT_PUBLIC_SUPABASE_URL = url;
+      const { status, json } = await run();
+      expect(status).toBe(200);
+      expect(json).toMatchObject({ ok: true, enabled: true, stopped: "done" });
+      expect(createAdminClient).toHaveBeenCalledTimes(1);
+      expect(createAdminClient).toHaveBeenCalledWith(url);
+    }
+  );
+
+  it.each([
+    ["ausente", undefined],
+    ["vazia", ""],
+    ["só espaços", "   "],
+    ["Staging com espaço antes", ` ${STAGING_URL}`],
+    ["Staging com espaço depois", `${STAGING_URL} `],
+    ["Staging com quebra de linha", `${STAGING_URL}\n`],
+    ["http em vez de https", `http://${STAGING_REF}.supabase.co`],
+    ["host em maiúsculas", `https://${STAGING_REF.toUpperCase()}.SUPABASE.CO`],
+    ["esquema em maiúsculas", `HTTPS://${STAGING_REF}.supabase.co`],
+    ["porta 443 explícita", `${STAGING_URL}:443`],
+    ["outra porta", `${STAGING_URL}:8443`],
+    ["com usuário e senha", `https://user:pw@${STAGING_REF}.supabase.co`],
+    ["com caminho", `${STAGING_URL}/rest/v1`],
+    ["duas barras finais", `${STAGING_URL}//`],
+    ["com query", `${STAGING_URL}?x=1`],
+    ["com fragmento", `${STAGING_URL}#x`],
+    ["host terminado em ponto", `${STAGING_URL}.`],
+    ["Production", PRODUCTION_URL],
+    ["Production com barra final", `${PRODUCTION_URL}/`],
+    ["outro projeto", "https://another-project.supabase.co"],
+    ["ref como subdomínio de outro host", `https://${STAGING_REF}.supabase.co.evil.example`],
+    ["ref no caminho de outro host", `https://evil.example/${STAGING_REF}.supabase.co`],
+    ["ref em outro domínio", `https://${STAGING_REF}.supabase.in`],
+    ["malformada", "not-a-url"],
+    ["duas URLs", `${STAGING_URL},${PRODUCTION_URL}`],
+  ])("flag ligada + URL %s -> recusa antes do cliente, sem expor valores", async (_l, url) => {
+    restoreEnv("NEXT_PUBLIC_SUPABASE_URL", url);
+    const { status, json, text } = await run();
+    expect(status).toBe(500);
+    expect(json).toEqual({ ok: false, enabled: true, code: "STAGING_GUARD_REJECTED" });
+    expect(createAdminClient).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(error.mock.calls).toEqual([
+      ["release-balances cron:", { stage: "staging_guard", code: "STAGING_GUARD_REJECTED" }],
+    ]);
+    expect(warn).not.toHaveBeenCalled();
+    for (const out of [text, logged()]) {
+      expect(out).not.toContain(KEY_SENTINEL);
+      expect(out).not.toContain(STAGING_REF);
+      expect(out).not.toContain("gggpihphjjxndpfntnvm");
+      expect(out.toLowerCase()).not.toContain("supabase.co");
+      expect(out).not.toContain("evil.example");
+    }
+  });
+
+  it.each([[undefined], ["false"], ["TRUE"], ["1"], [" true"]])(
+    "flag %s + URL de Production -> resposta desligada de sempre, sem cliente nem log",
+    async (flag) => {
+      restoreEnv("MARKETPLACE_RELEASE_ENABLED", flag);
+      process.env.NEXT_PUBLIC_SUPABASE_URL = PRODUCTION_URL;
+      const { status, json } = await run();
+      expect(status).toBe(200);
+      expect(json).toEqual({ ok: true, enabled: false });
+      expect(createAdminClient).not.toHaveBeenCalled();
+      expect(calls).toHaveLength(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+    }
+  );
+
+  it("flag desligada + URL ausente -> resposta desligada de sempre, sem cliente", async () => {
+    delete process.env.MARKETPLACE_RELEASE_ENABLED;
+    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const { status, json } = await run();
+    expect(status).toBe(200);
+    expect(json).toEqual({ ok: true, enabled: false });
+    expect(createAdminClient).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("autenticação inválida vem antes da trava: 401 mesmo com URL de Production, sem log", async () => {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = PRODUCTION_URL;
+    const { status } = await run(req({ auth: "Bearer errado" }));
+    expect(status).toBe(401);
+    expect(createAdminClient).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("HEAD -> 405 mesmo com flag ligada e URL de Production", async () => {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = PRODUCTION_URL;
+    const { HEAD } = await import("./route");
+    const res = await HEAD();
+    expect(res.status).toBe(405);
+    expect(createAdminClient).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
   });
 });
 

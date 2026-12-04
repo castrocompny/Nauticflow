@@ -2,6 +2,18 @@ export const STAGING_TRIAL_DAYS = 7;
 
 const STAGING_SUPABASE_PROJECT_REF = "ddlgkrpjzmtgmoucangh";
 
+// Trava de homologação (rota de liberação de saldo do marketplace): só a URL
+// exata do Supabase Staging, com ou sem barra final. Comparação textual, sem
+// normalizar -- new URL() aceitaria ":443", maiúsculas etc.
+const CONFIRMED_STAGING_SUPABASE_URLS: ReadonlySet<string> = new Set([
+  `https://${STAGING_SUPABASE_PROJECT_REF}.supabase.co`,
+  `https://${STAGING_SUPABASE_PROJECT_REF}.supabase.co/`,
+]);
+
+export function isConfirmedStagingSupabaseUrl(value: unknown): value is string {
+  return typeof value === "string" && CONFIRMED_STAGING_SUPABASE_URLS.has(value);
+}
+
 export function isStagingTrialGrantEnabled(
   env: Record<string, string | undefined> = process.env
 ): boolean {

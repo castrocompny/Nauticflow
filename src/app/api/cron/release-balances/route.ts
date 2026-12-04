@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { timingSafeEqual } from "crypto";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { safeDbErrorCode } from "@/lib/safe-log-codes";
+import { isConfirmedStagingSupabaseUrl } from "@/lib/staging-trial";
 
 // Liberação de saldo bloqueado do marketplace (blocked -> available) em lote,
 // usando as funções da migration 0098:
@@ -16,6 +17,13 @@ import { safeDbErrorCode } from "@/lib/safe-log-codes";
 //     da agenda); ausente/errado -> 401, antes de qualquer outra coisa.
 //   * Mesmo autenticada, só cria o cliente do banco com
 //     MARKETPLACE_RELEASE_ENABLED exatamente "true".
+//   * Trava de homologação: com a flag ligada, NEXT_PUBLIC_SUPABASE_URL tem de
+//     ser exatamente a URL do Supabase Staging (com ou sem barra final);
+//     ausente ou diferente -> 500 STAGING_GUARD_REJECTED antes de criar o
+//     cliente ou ler a chave, sem o valor no log/resposta. A leitura é
+//     dinâmica (o Next substitui process.env.NEXT_PUBLIC_* no build) e o
+//     cliente é criado com essa mesma URL validada. Para operar em Production
+//     esta trava precisa ser removida conscientemente.
 //   * HEAD responde 405 (o Next ligaria HEAD ao GET, e GET move saldo).
 //
 // Limites por execução: páginas de 50, no máximo 200 reservas, prazo de 45 s
@@ -107,6 +115,15 @@ export async function GET(request: Request) {
     return NextResponse.json({ ok: true, enabled: false });
   }
 
+  // Leitura em tempo de execução: o Turbopack troca pelo valor do build até
+  // leituras por alias (const env = process.env; env["NEXT_PUBLIC_..."]) --
+  // verificado no bundle. Reflect.get não é avaliado estaticamente.
+  const supabaseUrl: unknown = Reflect.get(process.env, "NEXT_PUBLIC_SUPABASE_URL");
+  if (!isConfirmedStagingSupabaseUrl(supabaseUrl)) {
+    console.error("release-balances cron:", { stage: "staging_guard", code: "STAGING_GUARD_REJECTED" });
+    return NextResponse.json({ ok: false, enabled: true, code: "STAGING_GUARD_REJECTED" }, { status: 500 });
+  }
+
   const deadline = performance.now() + TIME_BUDGET_MS;
   const stats = {
     listed: 0, released: 0, releasedCents: 0, replayed: 0,
@@ -120,7 +137,7 @@ export async function GET(request: Request) {
 
   let admin: ReturnType<typeof createAdminClient>;
   try {
-    admin = createAdminClient();
+    admin = createAdminClient(supabaseUrl);
   } catch {
     console.error("release-balances cron:", { stage: "admin_client", code: "ADMIN_CLIENT_UNAVAILABLE" });
     return NextResponse.json({ ok: false, enabled: true, code: "ADMIN_CLIENT_UNAVAILABLE" }, { status: 500 });
