@@ -54,6 +54,8 @@ const MARKETPLACE_PAYMENT_EVENTS = new Set([
 ]);
 
 const REFUND_EVENTS = new Set(["PAYMENT_REFUND_IN_PROGRESS", "PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED", "PAYMENT_REFUND_DENIED"]);
+// ações que reconcile_marketplace_refund_webhook_event (0095) devolve com um registro salvo
+const REFUND_RECONCILE_ACTIONS = new Set(["processing", "failed", "completed", "no_op", "manual_review_created", "manual_review_existing"]);
 
 // Eventos intermediários -- nunca definitivos, sempre mantêm o saque em
 // 'processing' sem tocar o ledger (o valor continua reservado em
@@ -622,6 +624,69 @@ async function handleMarketplacePaymentEvent(
     return NextResponse.json({ ok: true, outcome });
   }
 
+  if (REFUND_EVENTS.has(event)) {
+    // PAYMENT_REFUND_IN_PROGRESS / PAYMENT_REFUNDED / PAYMENT_PARTIALLY_
+    // REFUNDED / PAYMENT_REFUND_DENIED -- correlação segura via
+    // reconcile_marketplace_refund_webhook_event (migration 0060): nunca
+    // por texto/reason, sempre payment_id + provider_refund_id (quando
+    // disponível). Sem correlação confiável -- cai pra manual_review,
+    // nunca inventa lançamento, nunca mexe em saldo.
+    //
+    // PENDÊNCIA: o campo exato onde o Asaas reporta o id do refund em si
+    // (distinto de payment.id) e o valor estornado nestes eventos
+    // específicos não foram confirmados contra a documentação oficial ao
+    // vivo nesta sessão -- mesma categoria de pendência já registrada pro
+    // payload de transfer/PHONE. `payment.refunds` (array, item mais
+    // recente: `id` e `value`) é o melhor palpite informado disponível
+    // agora; precisa de validação real antes de qualquer uso em produção.
+    const refunds = Array.isArray((payment as Record<string, unknown>).refunds)
+      ? ((payment as Record<string, unknown>).refunds as Record<string, unknown>[])
+      : [];
+    const lastRefund = refunds.length > 0 ? refunds[refunds.length - 1] : undefined;
+    // 0095: ID vazio ou só com espaços conta como ausente (nunca vira vínculo)
+    const providerRefundId = typeof lastRefund?.id === "string" && lastRefund.id.trim() !== "" ? lastRefund.id : null;
+    // valor do corpo (não verificado) vem SÓ do item do estorno: ausente ou
+    // inválido vira null ("não informado"), nunca arredondado. payment.value
+    // (valor da cobrança) nunca substitui: num estorno total coincidiria com o
+    // esperado e a 0095 trataria como valor de estorno confirmado.
+    const reportedAmountCents = providerReaisToCents(lastRefund?.value);
+
+    const { data, error } = await supabase
+      .rpc("reconcile_marketplace_refund_webhook_event", {
+        p_payment_id: internalPaymentId,
+        p_provider_refund_id: providerRefundId,
+        p_event_type: event,
+        p_reported_amount_cents: reportedAmountCents,
+      })
+      .maybeSingle();
+
+    // 0095: 200 só quando a RPC devolve um registro salvo (pedido real ou
+    // revisão) com uma ação conhecida; qualquer outra resposta vira 5xx.
+    const candidate = error ? null : (data as { refund_id?: unknown; action?: unknown } | null);
+    const row =
+      candidate && typeof candidate.refund_id === "string" && candidate.refund_id !== "" &&
+      typeof candidate.action === "string" && REFUND_RECONCILE_ACTIONS.has(candidate.action)
+        ? (candidate as { refund_id: string; action: string })
+        : null;
+    if (!row) {
+      // Migration 0093: erro ou retorno vazio nunca vira 200 -- responde 5xx
+      // para o Asaas reenviar. A RPC é idempotente pelo estado do pedido
+      // (sob for update), por isso este bloco roda ANTES da marca de dedupe.
+      logSecurityEvent("refund_reconciliation_required", { paymentId: internalPaymentId, eventType: event, errorCode: error ? safeDbErrorCode(error) : "UNEXPECTED_RESULT" });
+      return NextResponse.json({ error: "refund_reconciliation_failed" }, { status: 500 });
+    }
+    if (row.action === "manual_review_created" || row.action === "manual_review_existing") {
+      // não é uma falha do webhook em si -- é um estado real que precisa
+      // de atenção humana (refund sem correlação confiável, ou valor
+      // divergente do esperado). Logado como sinalização administrativa,
+      // não como erro.
+      logSecurityEvent("refund_reconciliation_required", { paymentId: internalPaymentId, eventType: event });
+    }
+
+    revalidatePath("/financeiro");
+    return NextResponse.json({ ok: true });
+  }
+
   const { error: dedupeError } = await supabase
     .from("processed_webhook_events")
     .insert({ provider: "asaas", event_type: event, event_key: eventKey });
@@ -658,57 +723,6 @@ async function handleMarketplacePaymentEvent(
       logSecurityEvent("payment_cleanup_failed", { paymentId: internalPaymentId });
     }
     revalidatePath("/reservas");
-    return NextResponse.json({ ok: true });
-  }
-
-  if (REFUND_EVENTS.has(event)) {
-    // PAYMENT_REFUND_IN_PROGRESS / PAYMENT_REFUNDED / PAYMENT_PARTIALLY_
-    // REFUNDED / PAYMENT_REFUND_DENIED -- correlação segura via
-    // reconcile_marketplace_refund_webhook_event (migration 0060): nunca
-    // por texto/reason, sempre payment_id + provider_refund_id (quando
-    // disponível). Sem correlação confiável -- cai pra manual_review,
-    // nunca inventa lançamento, nunca mexe em saldo.
-    //
-    // PENDÊNCIA: o campo exato onde o Asaas reporta o id do refund em si
-    // (distinto de payment.id) e o valor estornado nestes eventos
-    // específicos não foram confirmados contra a documentação oficial ao
-    // vivo nesta sessão -- mesma categoria de pendência já registrada pro
-    // payload de transfer/PHONE. `payment.refunds` (array, item mais
-    // recente) e `payment.value` são o melhor palpite informado disponível
-    // agora; precisam de validação real antes de qualquer uso em produção.
-    const refunds = Array.isArray((payment as Record<string, unknown>).refunds)
-      ? ((payment as Record<string, unknown>).refunds as Record<string, unknown>[])
-      : [];
-    const lastRefund = refunds.length > 0 ? refunds[refunds.length - 1] : undefined;
-    const providerRefundId = typeof lastRefund?.id === "string" ? lastRefund.id : null;
-    const reportedValue = typeof lastRefund?.value === "number" ? lastRefund.value : (typeof payment.value === "number" ? payment.value : null);
-    // valor do corpo (não verificado): inválido vira null ("não informado"), o
-    // mesmo caminho de quando o corpo não traz valor -- nunca arredondado.
-    const reportedAmountCents = providerReaisToCents(reportedValue);
-
-    const { data, error } = await supabase
-      .rpc("reconcile_marketplace_refund_webhook_event", {
-        p_payment_id: internalPaymentId,
-        p_provider_refund_id: providerRefundId,
-        p_event_type: event,
-        p_reported_amount_cents: reportedAmountCents,
-      })
-      .maybeSingle();
-
-    if (error) {
-      logSecurityEvent("refund_reconciliation_required", { paymentId: internalPaymentId, eventType: event, errorCode: safeDbErrorCode(error) });
-    } else {
-      const row = data as { action: string } | null;
-      if (row?.action === "manual_review_created" || row?.action === "manual_review_existing") {
-        // não é uma falha do webhook em si -- é um estado real que precisa
-        // de atenção humana (refund sem correlação confiável, ou valor
-        // divergente do esperado). Logado como sinalização administrativa,
-        // não como erro.
-        logSecurityEvent("refund_reconciliation_required", { paymentId: internalPaymentId, eventType: event });
-      }
-    }
-
-    revalidatePath("/financeiro");
     return NextResponse.json({ ok: true });
   }
 

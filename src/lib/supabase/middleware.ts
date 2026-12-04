@@ -2,6 +2,15 @@ import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
 export async function updateSession(request: NextRequest) {
+  // Cron de liberação de saldo do marketplace (GET /api/cron/release-balances,
+  // 0098): autentica só por Authorization: Bearer $CRON_SECRET na própria rota.
+  // Retorno ANTES de consultar a sessão, para que uma falha do Supabase Auth
+  // não impeça a rota de responder 401/200. Caminho EXATO (sem prefixo, sem
+  // variação de caixa ou encoding) -- qualquer outra coisa segue exigindo sessão.
+  if (request.nextUrl.pathname === "/api/cron/release-balances") {
+    return NextResponse.next({ request });
+  }
+
   let response = NextResponse.next({ request });
 
   const supabase = createServerClient(

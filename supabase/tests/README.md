@@ -1064,3 +1064,275 @@ porque o arquivo ainda não existia.
 Limites: inventário igual demonstra igualdade dos campos registrados, não
 ausência de mudança em dados/volumes; fixtures inserem saques direto (sem saldo
 real); nada disto valida produção, grants remotos ou o Asaas.
+
+## 0093 em Supabase local descartável (2026-12-02)
+
+- Fonte: main local `b090ec4` + alterações não commitadas da 0093 (migration,
+  `database/marketplace_refund_finalize.test.sql`, rota do webhook).
+- Ambiente: cópia de `supabase/` num diretório temporário, `project_id`
+  `nf0093-lab`, `supabase start` via Docker Desktop (sem `--linked`, sem projeto
+  remoto), `setup/service_role_platform_grants.sql` copiado como
+  `99990_*`. Chain aplicada até 0093 (0083–0088 seguem ausentes). Dados
+  fictícios, cada suíte em transação revertida.
+- Primeira rodada: 36/37 — o teste 21 esperava `manual_review_created` no
+  reenvio do evento com `provider_refund_id` divergente; o comportamento real
+  (`no_op`, reencontra a linha manual_review pelo mesmo id) é o correto.
+  Corrigida só a expectativa do teste.
+- Rodada final `supabase test db supabase/tests/database`: **330/330 PASS**,
+  `marketplace_refund_finalize` 37/37. Rodar a pasta `tests/` inteira inclui
+  `setup/` como suíte sem plano (`No plan found`) — artefato do harness, não
+  falha de migration.
+- Não executado nesta rodada: controle negativo contra a chain sem 0093,
+  corrida real em duas sessões, build. Stack local encerrada ao fim
+  (`supabase stop --no-backup`). A corrida real 0094 × 0093 foi executada
+  depois -- ver a seção seguinte.
+
+## Corrida 0094 × 0093 com o mesmo `provider_refund_id` (`offline/race-0094-0093-refund-id.sh`, 2026-12-03)
+
+Teste de regressão de duas sessões `psql` reais para
+`mark_marketplace_refund_processing` (0094) × `reconcile_marketplace_refund_webhook_event`
+(0093), funções reais chamadas como `service_role`, dados fictícios.
+
+- Onde rodar: **só num laboratório novo e descartável, criado para este
+  teste**. O preflight não comprova que um banco existente pode ser apagado:
+  ele confere um conjunto de tabelas (abaixo) e recusa se achar dados nelas,
+  mas não enxerga Storage nem outros schemas e não sabe se alguém precisa
+  daquele stack. Por isso o bloco abaixo não reseta nada, e o script também
+  não apaga nem reseta. Decidir que um stack existente é descartável é
+  responsabilidade de quem roda, fora do script e fora deste bloco.
+- Comando (Bash, na raiz do repositório, no laboratório novo). O `&&` só
+  executa o teste se o preflight (só leitura) sair com rc 0; confira o destino
+  impresso:
+  ```
+  NF_RACE_LAB_DISPOSABLE=1 bash supabase/tests/offline/race-0094-0093-refund-id.sh --preflight &&
+  NF_RACE_LAB_DISPOSABLE=1 bash supabase/tests/offline/race-0094-0093-refund-id.sh
+  ```
+  rc 0 = todas as verificações ok; rc 1 = falha; rc 2 = recusa. Se o preflight
+  recusar por dados, aquele stack não é um laboratório novo: não rode o teste
+  nele.
+- Destino fixado e recusas (rc 2, antes de gravar qualquer coisa; valem para
+  `--preflight` e para a execução):
+  - `DOCKER_HOST` definido (qualquer valor, inclusive vazio). O contexto é lido
+    uma vez (`NF_RACE_DOCKER_CONTEXT` ou `docker context show`) e todas as
+    chamadas seguintes usam `docker --context <contexto>`; o endpoint precisa
+    ser `npipe://` ou `unix://`; contexto inexistente é recusado.
+  - Toda chamada `docker` passa por GNU `timeout` (sondagens e guardas:
+    `NF_RACE_DOCKER_TIMEOUT`, padrão 20s, só dígitos e diferente de zero --
+    `0`, `00`, `000`... são recusados, porque para o GNU `timeout` zero
+    desliga o limite; sessões, C1 e reenvios: 75s); Docker
+    que não responde vira recusa (rc 2) ou cenário reprovado, nunca espera
+    indefinida. Sem GNU `timeout` o script recusa.
+  - container `supabase_db_<project_id de supabase/config.toml>` inspecionado
+    uma vez: em execução, nome exato, imagem `[public.ecr.aws/]supabase/postgres:<tag>`,
+    `com.supabase.cli.project` igual ao `project_id` e
+    `com.supabase.cli.workdir` igual ao diretório deste repositório (sem
+    distinção de caixa só no Windows). Todos os `docker exec` usam o **ID**
+    inspecionado (64 hex), não o nome: um container trocado depois da
+    inspeção não recebe comandos.
+  - `psql` dentro do container pelo socket local (`-h /var/run/postgresql
+    -d postgres`), com `PGSERVICE`/`PGHOST`/`PGHOSTADDR`/`PGPORT`/`PGDATABASE`/
+    `PGUSER`/`PGOPTIONS` do container removidas; o banco precisa responder com
+    `inet_server_addr()` nulo (socket), `current_database() = postgres` e
+    isolamento padrão `read committed` (o portão depende dele). O preflight
+    imprime contexto, endpoint, container, imagem, workdir e
+    `system_identifier`.
+  - sem `NF_RACE_LAB_DISPOSABLE=1` (declaração explícita de laboratório
+    descartável, exigida também no preflight), ou sem 0093 e 0094 aplicadas.
+  - dados a preservar: o banco precisa ter zero linhas em `companies`,
+    `clients`, `reservations`, `payments`, `marketplace_refunds`,
+    `marketplace_ledger_entries` e `auth.users`, e não ter o schema
+    `race_lab`. Se a contagem falhar ou vier ilegível, também recusa (não há
+    "ok" sem a confirmação). O projeto não tem seed, então um laboratório
+    novo passa.
+  - Limite: a combinação acima reduz o risco de rodar fora do laboratório, mas
+    não prova que um banco nunca terá dados reais; um socket local encaminhado
+    para outro daemon não é detectável pelo script.
+- Persistência: os dados fictícios e o schema `race_lab` (portão)
+  **ficam no laboratório**: depois da execução ele está sujo e não serve para
+  pgTAP nem para outra execução (o script recusa rodar de novo no mesmo
+  banco); descarte-o e use outro laboratório novo.
+- Sincronização (caminho de sucesso): a sessão 1 executa a operação e fica no
+  portão `race_lab.gate` com a transação aberta (`begin isolation level read
+  committed`). As sessões têm `application_name` com um token desta execução e
+  são identificadas por pid. O portão só é aberto depois de comprovar:
+  - R1–R4: a sessão 2 está em `wait_event_type = Lock`, o pid da sessão 1 está
+    em `pg_blocking_pids` e a trava aguardada em `pg_locks` é
+    `transactionid:<xid da sessão 1>:ShareLock` (impressa como "trava
+    observada"). Isso prova a espera pela transação da sessão 1 (linha
+    gravada/travada por ela), não qual trava consultiva do fluxo foi tocada.
+  - R0 (controle, reservas diferentes): a sessão 2 conectou, terminou e saiu
+    com rc 0 **enquanto** a sessão 1 continuava no portão.
+  - Caminho de falha: se uma comprovação falha, o portão é aberto só para
+    encerrar o cenário, que fica reprovado (o resultado posterior não conta
+    como prova de sobreposição).
+- Limites de tempo e saída: `lock_timeout` 20s e `statement_timeout` 45s em
+  todas as sessões; portão 30s (`RACE_GATE_TIMEOUT`); 60s de espera por
+  processo (ao estourar, a sessão é encerrada e o cenário reprovado) e 75s de
+  `timeout` no próprio `docker exec`; sondagens com `statement_timeout` 10s,
+  `timeout` do Docker e prazo total. Os códigos de saída de todos os processos
+  são conferidos (rc 0 esperado em R0–R4 e nos reenvios; C1 exige rc != 0).
+- Limpeza na saída (normal, falha, `TERM` ou `INT`): abre os portões, tenta
+  encerrar as sessões desta execução, espera os processos em segundo plano
+  registrados e encerra os que restarem (com os filhos), e imprime
+  `# limpeza: sessões desta execução restantes=N processos locais
+  restantes=M`. Se N ou M não for 0, a execução falha (rc 1 se ia passar).
+  **Limitação: a limpeza de processos é tentativa, não comprovada.** A linha
+  mostra só o que o script contou: as sessões são contadas antes de encerrar
+  os processos locais e não são recontadas depois; o `ps` sem `-W` não vê
+  processos nativos do Windows (`docker.exe`) e uma falha do `ps` vira 0; o
+  `wait` final não tem prazo nem passa a `KILL`; e não está provado que o
+  `psql` dentro do container termina quando o cliente `docker` é morto pelo
+  `timeout`. Os resultados do G4 abaixo são de uma execução, não uma prova.
+- Cenários: R1–R3 (0094 grava o id sem confirmar × webhook REFUNDED /
+  IN_PROGRESS / DENIED do mesmo id) conferem o retorno, os pedidos da reserva
+  e **os lançamentos da reserva inteira** (qualquer `reference_id`). R4 (ordem
+  inversa: webhook conclui sem confirmar × 0094 com o mesmo id; depois reenvio
+  do webhook e nova chamada da 0094) compara pedido (hash da linha
+  obrigatoriamente lido) e lançamentos da reserva antes e depois de cada passo
+  e prova que a 0094 concorrente não gravou (`updated_at` igual ao início da
+  transação do webhook). C1: chamada inválida com rc != 0 e
+  `INVALID_REFUND_EVENT_TYPE`.
+- Rodada 10 (TDD, harness offline fora do repositório, 2026-12-03): `docker`
+  e `supabase` falsos que só registram a chamada e falham; nenhum Docker real,
+  banco ou reset foi tocado.
+  - RED contra a versão anterior: **16 ok / 16 falhas** -- `00`, `000` e
+    `0000000000` passavam da validação e chegavam ao `docker`; `db reset` no
+    bloco copiável e no cabeçalho; sem o aviso de laboratório novo e sem a
+    limpeza como limitação.
+  - GREEN: **32/32** -- `0`, `00`, `000`, `0000000000` recusados (rc 2) sem
+    nenhuma chamada a `docker` ou `supabase`; controles `5`, `007` e `20`
+    passam da validação; bloco e cabeçalho sem `db reset`.
+  - Teste completo, pgTAP e Vitest **não** foram rodados nesta rodada (só
+    script e README mudaram; nenhuma consulta ao banco mudou).
+- Proteções testadas (TDD, harness de teste fora do repositório, 2026-12-03),
+  com preflight antes de cada reset:
+  - RED contra a versão anterior do script: **7 ok / 8 falhas** -- Docker
+    travado (shim de teste que trava `docker exec`) estourou o limite externo
+    de 60s (rc 124); `exec` pelo nome do container e uma chamada sem
+    `--context`; preflight com dados e preflight sem conseguir contar
+    (`payments` renomeada só no laboratório) saíram com "ok" rc 0; sem a linha
+    de confirmação da limpeza após `TERM` no meio do R1.
+  - GREEN: **15/15** -- preflight vazio ok; Docker travado recusado em < 30s
+    (`NF_RACE_DOCKER_TIMEOUT=5`); todos os `exec` com ID de 64 hex e
+    `--context`; `TERM` no meio do R1 sai em < 30s com rc != 0, confirma
+    `restantes=0`/`restantes=0`, sem sessões `race%` no banco e com o número de
+    `docker.exe` de volta à linha de base; preflight com dados e sem contagem
+    recusados (rc 2).
+  - Teste completo só depois de preflight ok no banco recém-resetado: **64/64**,
+    limpeza `0/0`; preflight logo depois recusou (43 linhas de dados do
+    teste). pgTAP 369/369, Vitest 414/414. Migrations não alteradas.
+  - Não exercitado: contexto Docker remoto real; um socket local encaminhado
+    para outro daemon continua indetectável.
+- Resultados da rodada anterior (Supabase CLI 2.114.0, Docker Desktop,
+  contexto `desktop-linux`, preflight antes de cada reset):
+  - Recusas exercitadas (todas rc 2, sem gravar): `DOCKER_HOST=tcp://…` e
+    `DOCKER_HOST=npipe://…`, `DOCKER_CONTEXT` inexistente, cópia do script com
+    `project_id` de outro projeto (container inexistente), cópia com o mesmo
+    `project_id` em outro diretório (workdir divergente), sem
+    `NF_RACE_LAB_DISPOSABLE`; segunda execução no mesmo banco (rodadas
+    anteriores). Não exercitado: contexto Docker remoto real.
+  - RED de resultado (conciliação anterior à correlação exata refeita,
+    aplicada só no laboratório via `psql`): **56 ok / 8 falhas**, só nos
+    resultados de R1–R3; espera, trava `transactionid`, sobreposição do R0 e
+    rcs ok.
+  - RED de mutação (só no laboratório: 0094 tocando `updated_at` na repetição
+    com o mesmo id + gatilho que grava lançamento extra na reserva com outro
+    `reference_id`): **58 ok / 6 falhas** -- lançamentos da reserva em R1/R4,
+    "0094 concorrente não gravou" e "pedido idêntico antes/depois da nova
+    chamada da 0094".
+  - GREEN com a 0093/0094 atuais: **64/64**; nenhuma sessão da execução
+    restante no banco. pgTAP `tests/database` 369/369 e Vitest 414/414 na
+    mesma rodada. Arquivos de migration não alterados.
+  - Não forçado: falha do controle R0 (sessão 2 bloqueada) e estouro dos
+    limites de tempo.
+- Rodada anterior (sincronização por `pg_sleep`, depois portão sem pids/limites):
+  RED 10 falhas / GREEN 17/17; depois RED 29 ok / 10 falhas / GREEN 39/39.
+  Revisão Codex apontou R0 aprovável antes da conexão da sessão 2, sessões por
+  nome fixo, falta de limites de tempo, destino do `psql` não fixado e R4 sem
+  estado antes/depois -- tratados acima.
+- Limites: não cobre a criação real de pedidos (0091) nem o adapter do Asaas.
+- Decisão pendente (não tratada aqui; revisão Codex de 2026-12-03): com o
+  pedido ainda sem id, um webhook com id `X` diferente do que a iniciação
+  (0094) gravará como `Y` pode ser associado pela regra do único aberto e
+  concluir/avançar o pedido; depois a 0094 com `Y` devolve o estado real
+  (`completed/X`) ou leva um pedido em aberto a `manual_review`. Se a 0094
+  gravar `Y` antes, o webhook `X` vira `manual_review`. O resultado depende de
+  quem grava primeiro; trava de reserva na 0094 só ordenaria as transações.
+  Fechar exige decisão de produto (ex.: não associar pela regra do único
+  aberto enquanto o pedido aguarda a iniciação).
+
+## 0096 em Supabase local descartável (2026-12-03)
+
+`marketplace_withdrawal_release_columns.test.sql` chama as funções REAIS
+`request_marketplace_withdrawal` (como `authenticated`, com
+`request.jwt.claims`) e `release_marketplace_reservation_balance` (como
+`service_role`), com dados fictícios, numa transação revertida. Cada chamada
+é capturada por um helper que guarda o resultado ou o erro (a falha desfaz só
+a própria chamada).
+
+- Fixture: a saída fica com horário no futuro e status `encerrada` porque o
+  gatilho da 0014/0073 proíbe criar saída no passado; a liberação confere o
+  status da saída e o `service_at_snapshot` do pagamento (3 dias atrás).
+- RED contra a cadeia sem a 0096: **27/41 falhas**, todas `column reference
+  "status"/"reservation_id" is ambiguous` ou consequência.
+- GREEN com a 0096: **41/41**; com o teste de alertas da 0095 (dois asserts de
+  catálogo passaram a procurar o texto qualificado `mr.`): 154/154.
+- Suíte completa em laboratório recriado do zero com a 0096 na cadeia:
+  **564/564**. Vitest 426/426; `tsc` ok.
+- Não cobre: estorno `processing` × saque, segunda reserva da mesma empresa,
+  handler `unique_violation` da liberação, mesma chave de saque em outra
+  empresa, `FORBIDDEN`, `DEPARTURE_NOT_CONCLUDED`, `RELEASE_NOT_YET_DUE`,
+  concorrência real, produção.
+
+## 0097 em Supabase local descartável (2026-12-03)
+
+- pgTAP: `departure_finalized_guard.test.sql` (26) e
+  `departure_delete_release_lock.test.sql` (21). RED da ordem das travas: 2
+  falhas em 21; GREEN 47/47; suíte inteira **611/611** em laboratório
+  recriado do zero.
+- Concorrência real (duas sessões psql, funções reais, dados fictícios):
+  `supabase/tests/offline/race-0097-release-lock.sh`, mesmas guardas e portão
+  de `race-0094-0093-refund-id.sh` (só laboratório local novo e vazio,
+  `NF_RACE_LAB_DISPOSABLE=1`; deixa `race_lab` e fixtures -- descarte o
+  laboratório). Cenários X1-X6 (saída/reserva x liberação), X7a-X7d (exclusão
+  da empresa inteira x liberação; X7c/X7d alargam a janela com uma sessão 0
+  que segura, sem commit, a mesma chave única e desfaz) e X8 (reserva muda de
+  empresa durante a espera). RED 10 falhas (deadlock em X7c/X7d); GREEN
+  **78/78**, sem deadlock.
+- Limites: a instrumentação prova o ciclo, não a frequência; asserção de
+  ordem do pgTAP baseada em `strpos` (pode casar comentário); X8 não confere o
+  `company_id` gravado antes do portão nem exige o ponto exato da recusa, e só
+  cobre reservas que podem trocar de empresa (a 0080 bloqueia a troca em
+  reservas do marketplace). Nada remoto.
+
+## 0098 em Supabase local descartável (2026-12-03)
+
+- Fonte: main local com as alterações não commitadas 0093-0098. Laboratórios
+  `nf0098-lab-a/b/c`: cópia de `supabase/` no diretório temporário da sessão,
+  `project_id` e portas próprios (`db` 57432, `shadow` 57430), seed
+  desligado, `supabase db start` (sem projeto vinculado),
+  `setup/service_role_platform_grants.sql` como `99990_*`. Para
+  `staging_trial_atomic_grant` rodar, `grant select on public.admin_audit_log
+  to service_role` aplicado só no laboratório (suporte auxiliar, não produto).
+  Dados fictícios; os três laboratórios foram parados com `--no-backup` e o
+  volume `supabase_edge_runtime_*` restante foi removido; nenhum container ou
+  volume `nf0098` ficou.
+- pgTAP `marketplace_releasable_list.test.sql` (54): RED -- sem a 0098 a
+  função não existia; numa sonda com as mesmas fixtures, a liberação da 0097
+  liberou a reserva com empate de `created_at` em que o `failed` tem o id
+  maior. GREEN 50/50 no laboratório a; reforço pedido pelo Codex (estorno
+  `processing`, estorno aberto em pagamento antigo da reserva, exigir chamada
+  sem erro nas páginas vazias) → 54/54.
+- Suíte inteira: **661/661** no laboratório b e **665/665** no laboratório c,
+  ambos recriados do zero com a 0098.
+- Mutações provisórias da lista, só no laboratório c (sem `processing`;
+  estorno filtrado por `payment_id`): 8 falhas em 54 cada; com a 0098
+  original reaplicada, PASS.
+- Concorrência: `offline/race-0097-release-lock.sh` no laboratório b, com a
+  0098 aplicada e a liberação com `p.id desc` conferida no banco: **78/78**,
+  `pg_stat_database.deadlocks` 0. Rodado antes do reforço, que mudou só o
+  pgTAP. O preflight do script ainda exige só 0096/0097.
+- Limites: a lista é global, então o pgTAP supõe banco sem outras reservas
+  elegíveis (rodar em laboratório novo, não depois do race); saldo acima de
+  `int` anunciado pela lista e recusado pela liberação (achado baixo do
+  Codex, não aplicado); nada remoto.

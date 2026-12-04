@@ -127,6 +127,22 @@ implicitamente protegidas:
   `check`, migration `0000`) -- nunca passa dessa checagem. Também já era
   verdade antes desta revisão.
 
+**Estado em 2026-12-03 (diagnóstico somente leitura + migration 0096 local).**
+Esta ADR define as condições da liberação, não quem a dispara. No
+repositório não há disparador: nenhuma chamada a
+`release_marketplace_reservation_balance` no app, em outra função SQL,
+gatilho, `pg_cron`/`pg_net` ou Edge Function; o único cron (`vercel.json:5`
+→ `/api/cron/extend-schedules`) só estende a agenda, e `finalizeDeparture`
+(`src/app/(app)/saidas/actions.ts:221`) só marca a saída `encerrada`. A
+versão da 0055 falhava com coluna ambígua (`reservation_id`) em toda chamada
+que chegava ao bloqueio por estorno; a migration `0096` (main LOCAL, sem
+commit) corrige isso preservando as regras acima e foi validada só em
+laboratório local descartável. Conferência somente leitura em produção
+(2026-12-03): Supabase sem `pg_cron`/`pg_net` e `vercel.json` do deploy
+atual só com o cron da agenda -- disparador não encontrado nos locais
+consultados. Versão instalada da função, painel da Vercel e agendadores
+externos não foram verificados. Pendência e próximo passo em `TASKS.md`.
+
 ## Check-in de passageiro -- existe, mas não é sinal financeiro
 
 **Auditoria do que já existe** (pedida explicitamente nesta revisão, antes

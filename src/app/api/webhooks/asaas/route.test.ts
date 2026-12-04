@@ -966,7 +966,7 @@ describe("POST /api/webhooks/asaas (safe error codes and refund amounts)", () =>
     ["above the Postgres int", "21474836.48"],
   ])("sends p_reported_amount_cents=null for an invalid refund value: %s", async (_label, rawValue) => {
     mocks.insert.mockResolvedValue({ error: null });
-    mocks.rpc.mockImplementation(() => ({ data: { action: "applied" }, error: null }));
+    mocks.rpc.mockImplementation(() => ({ data: { refund_id: "r", status: "completed", action: "completed" }, error: null }));
     const raw = `{"event":"PAYMENT_REFUNDED","id":"evt_r1","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","refunds":[{"id":"ref_1","value":${rawValue}}]}}`;
     const response = await POST(rawRequest(raw));
     expect(response.status).toBe(200);
@@ -975,9 +975,114 @@ describe("POST /api/webhooks/asaas (safe error codes and refund amounts)", () =>
 
   it("keeps a valid refund value in cents", async () => {
     mocks.insert.mockResolvedValue({ error: null });
-    mocks.rpc.mockImplementation(() => ({ data: { action: "applied" }, error: null }));
+    mocks.rpc.mockImplementation(() => ({ data: { refund_id: "r", status: "completed", action: "completed" }, error: null }));
     const raw = `{"event":"PAYMENT_REFUNDED","id":"evt_r2","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","refunds":[{"id":"ref_1","value":199.9}]}}`;
     await POST(rawRequest(raw));
     expect(mocks.rpc).toHaveBeenCalledWith("reconcile_marketplace_refund_webhook_event", expect.objectContaining({ p_reported_amount_cents: 19990 }));
+  });
+
+  // o valor do estorno vem só do item do estorno; payment.value (valor da
+  // cobrança) nunca o substitui -- num estorno total ele coincidiria com o
+  // esperado e encerraria alerta sem valor de estorno informado.
+  it.each([
+    ["PAYMENT_REFUNDED", "absent", `{"id":"ref_1"}`],
+    ["PAYMENT_PARTIALLY_REFUNDED", "absent", `{"id":"ref_1"}`],
+    ["PAYMENT_REFUND_DENIED", "absent", `{"id":"ref_1"}`],
+    ["PAYMENT_REFUND_DENIED", "null", `{"id":"ref_1","value":null}`],
+    ["PAYMENT_REFUNDED", "a numeric string", `{"id":"ref_1","value":"150"}`],
+  ])("%s with the refund value %s sends p_reported_amount_cents=null, never payment.value", async (event, _label, refundItem) => {
+    mocks.insert.mockResolvedValue({ error: null });
+    mocks.rpc.mockImplementation(() => ({ data: { refund_id: "r", status: "manual_review", action: "manual_review_created" }, error: null }));
+    const raw = `{"event":"${event}","id":"evt_rv","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","value":150,"refunds":[${refundItem}]}}`;
+    const response = await POST(rawRequest(raw));
+    expect(response.status).toBe(200);
+    expect(mocks.rpc).toHaveBeenCalledWith("reconcile_marketplace_refund_webhook_event", {
+      p_payment_id: PAYMENT_ID,
+      p_provider_refund_id: "ref_1",
+      p_event_type: event,
+      p_reported_amount_cents: null,
+    });
+  });
+
+  it("sends p_reported_amount_cents=null without a refunds array, even with payment.value", async () => {
+    mocks.insert.mockResolvedValue({ error: null });
+    mocks.rpc.mockImplementation(() => ({ data: { refund_id: "r", status: "manual_review", action: "manual_review_created" }, error: null }));
+    const raw = `{"event":"PAYMENT_REFUNDED","id":"evt_rw","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","value":150}}`;
+    await POST(rawRequest(raw));
+    expect(mocks.rpc).toHaveBeenCalledWith("reconcile_marketplace_refund_webhook_event", expect.objectContaining({ p_provider_refund_id: null, p_reported_amount_cents: null }));
+  });
+
+  it("uses the explicit refund value in cents, not payment.value", async () => {
+    mocks.insert.mockResolvedValue({ error: null });
+    mocks.rpc.mockImplementation(() => ({ data: { refund_id: "r", status: "completed", action: "completed" }, error: null }));
+    const raw = `{"event":"PAYMENT_PARTIALLY_REFUNDED","id":"evt_rx","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","value":300,"refunds":[{"id":"ref_1","value":149.9}]}}`;
+    await POST(rawRequest(raw));
+    expect(mocks.rpc).toHaveBeenCalledWith("reconcile_marketplace_refund_webhook_event", expect.objectContaining({ p_provider_refund_id: "ref_1", p_reported_amount_cents: 14990 }));
+  });
+
+  // 0093: a reconciliação roda ANTES da marca de dedupe e erro vira 5xx
+  it("responds 500 without writing the dedupe mark when the refund RPC fails", async () => {
+    mocks.insert.mockResolvedValue({ error: null });
+    mocks.rpc.mockImplementation(() => ({ data: null, error: { code: "XX000", message: `unexpected ${SENTINEL}` } }));
+    const raw = `{"event":"PAYMENT_REFUNDED","id":"evt_r3","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","refunds":[{"id":"ref_1","value":150}]}}`;
+    const response = await POST(rawRequest(raw));
+    expect(response.status).toBe(500);
+    expect(mocks.insert).not.toHaveBeenCalledWith("processed_webhook_events", expect.anything());
+    expect(mocks.log).toHaveBeenCalledWith("refund_reconciliation_required", { paymentId: PAYMENT_ID, eventType: "PAYMENT_REFUNDED", errorCode: "XX000" });
+    expect(JSON.stringify(mocks.log.mock.calls)).not.toContain("nfsynth");
+  });
+
+  it("responds 500 when the refund RPC returns no row", async () => {
+    mocks.insert.mockResolvedValue({ error: null });
+    mocks.rpc.mockImplementation(() => ({ data: null, error: null }));
+    const raw = `{"event":"PAYMENT_REFUND_DENIED","id":"evt_r4","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","refunds":[{"id":"ref_1","value":150}]}}`;
+    const response = await POST(rawRequest(raw));
+    expect(response.status).toBe(500);
+    expect(mocks.log).toHaveBeenCalledWith("refund_reconciliation_required", { paymentId: PAYMENT_ID, eventType: "PAYMENT_REFUND_DENIED", errorCode: "UNEXPECTED_RESULT" });
+  });
+
+  it("reprocesses a resent refund event even if an old dedupe mark exists", async () => {
+    mocks.insert.mockResolvedValue({ error: { code: "23505", message: "duplicate" } });
+    mocks.rpc.mockImplementation(() => ({ data: { refund_id: "r", status: "completed", action: "completed" }, error: null }));
+    const raw = `{"event":"PAYMENT_REFUNDED","id":"evt_r5","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","refunds":[{"id":"ref_1","value":150}]}}`;
+    const response = await POST(rawRequest(raw));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(mocks.rpc).toHaveBeenCalledWith("reconcile_marketplace_refund_webhook_event", expect.objectContaining({ p_provider_refund_id: "ref_1", p_reported_amount_cents: 15000 }));
+  });
+
+  // 0095: ID vazio ou só com espaços conta como ausente
+  it.each([
+    ["empty", '""'],
+    ["blank", '"   "'],
+  ])("sends p_provider_refund_id=null for a %s refund id", async (_label, rawId) => {
+    mocks.insert.mockResolvedValue({ error: null });
+    mocks.rpc.mockImplementation(() => ({ data: { refund_id: "r", status: "manual_review", action: "manual_review_created" }, error: null }));
+    const raw = `{"event":"PAYMENT_REFUNDED","id":"evt_r6","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","refunds":[{"id":${rawId},"value":150}]}}`;
+    const response = await POST(rawRequest(raw));
+    expect(response.status).toBe(200);
+    expect(mocks.rpc).toHaveBeenCalledWith("reconcile_marketplace_refund_webhook_event", expect.objectContaining({ p_provider_refund_id: null }));
+  });
+
+  // 0095: 200 só quando a RPC confirma um registro salvo (pedido ou revisão)
+  it.each([
+    ["without refund_id", { status: "manual_review", action: "manual_review_created" }],
+    ["with an unknown action", { refund_id: "r", status: "manual_review", action: "deferred" }],
+  ])("responds 500 without the dedupe mark when the refund RPC row comes %s", async (_label, row) => {
+    mocks.insert.mockResolvedValue({ error: null });
+    mocks.rpc.mockImplementation(() => ({ data: row, error: null }));
+    const raw = `{"event":"PAYMENT_REFUNDED","id":"evt_r7","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","refunds":[{"id":"ref_1","value":150}]}}`;
+    const response = await POST(rawRequest(raw));
+    expect(response.status).toBe(500);
+    expect(mocks.insert).not.toHaveBeenCalledWith("processed_webhook_events", expect.anything());
+    expect(mocks.log).toHaveBeenCalledWith("refund_reconciliation_required", { paymentId: PAYMENT_ID, eventType: "PAYMENT_REFUNDED", errorCode: "UNEXPECTED_RESULT" });
+  });
+
+  it("responds 200 for a manual review record confirmed by the RPC", async () => {
+    mocks.insert.mockResolvedValue({ error: null });
+    mocks.rpc.mockImplementation(() => ({ data: { refund_id: "r", status: "manual_review", action: "no_op" }, error: null }));
+    const raw = `{"event":"PAYMENT_REFUNDED","id":"evt_r8","payment":{"id":"pay_1","externalReference":"${PAYMENT_ID}","refunds":[{"id":"ref_9","value":150}]}}`;
+    const response = await POST(rawRequest(raw));
+    expect(response.status).toBe(200);
   });
 });

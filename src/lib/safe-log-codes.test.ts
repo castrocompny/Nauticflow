@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { safeErrorCode, safeDbErrorCode, safeProviderErrorCode } from "./safe-log-codes";
+import { safeErrorCode, safeDbErrorCode, safeProviderErrorCode, isSafeLogCode } from "./safe-log-codes";
 
 // Sentinelas SINTÉTICAS (não são dados reais): CPF de teste, e-mail em
 // domínio .invalid, e um texto externo com formato de "código" aparentemente
@@ -37,6 +37,19 @@ describe("safeDbErrorCode (erro do PostgREST/Postgres)", () => {
     "CONFLICT_CAPTURE_INVALID_INPUT", "CONFLICT_CAPTURE_POLICY_MISSING", "CONFLICT_CAPTURE_CAPACITY_EXCEEDED",
   ])("keeps the known SQL domain token %s (P0001)", (token) => {
     expect(safeDbErrorCode({ code: "P0001", message: token })).toBe(token);
+  });
+  // release_marketplace_reservation_balance (0053/0055/0097/0098), usada
+  // pelo cron /api/cron/release-balances
+  it.each([
+    "BOOKING_NOT_FOUND", "BOOKING_NOT_CONFIRMED", "REFUND_PENDING", "PAYMENT_NOT_PAID",
+    "DEPARTURE_NOT_CONCLUDED", "SERVICE_SNAPSHOT_MISSING", "RELEASE_NOT_YET_DUE", "NOTHING_TO_RELEASE",
+  ])("keeps the release token %s (P0001) and accepts it as a safe log code", (token) => {
+    expect(safeDbErrorCode({ code: "P0001", message: token })).toBe(token);
+    expect(isSafeLogCode(token)).toBe(true);
+  });
+  it("list limit/cursor errors (22023) keep only the SQLSTATE, never the message", () => {
+    expect(safeDbErrorCode({ code: "22023", message: "INVALID_LIMIT" })).toBe("22023");
+    expect(safeDbErrorCode({ code: "22023", message: "INVALID_CURSOR" })).toBe("22023");
   });
   it("drops an unknown token-shaped P0001 message carrying personal data (P0001 alone is not trust)", () => {
     const out = safeDbErrorCode({ code: "P0001", message: "CLIENTE_CPF_00000000000" });
